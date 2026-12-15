@@ -38,6 +38,7 @@ mod spill_arbiter;
 pub(crate) mod spill_buffer;
 pub use config::ExecutionConfig;
 pub use config::ExecutionMode;
+pub use config::ShuffleColumnEncoding;
 pub use config::ShuffleMode;
 pub use config::ShuffleWireCompression;
 pub use config::StageExecutionMode;

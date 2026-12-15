@@ -71,7 +71,12 @@ use crate::skip_index::build_stripe_bloom;
 use crate::stripe::BlockSpan;
 use crate::stripe::DistinctCount;
 
-fn encode_i64_for_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
+pub(crate) fn encode_i64_for_body(
+    vals: &[i64],
+    nulls: Option<&Bitmap>,
+    start: usize,
+    out: &mut Vec<u8>,
+) {
     if vals.is_empty() {
         out.extend_from_slice(&0i64.to_le_bytes());
         out.push(0);
@@ -109,7 +114,12 @@ fn encode_i64_for_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: 
     pack_u64_lanes(&deltas, bw, out);
 }
 
-fn encode_i64_delta_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
+pub(crate) fn encode_i64_delta_body(
+    vals: &[i64],
+    nulls: Option<&Bitmap>,
+    start: usize,
+    out: &mut Vec<u8>,
+) {
     if vals.is_empty() {
         out.extend_from_slice(&0i64.to_le_bytes());
         out.push(0);
@@ -177,6 +187,94 @@ fn encode_i64_rle_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: 
     for cnt in run_lens {
         write_varint_u32(cnt - 1, out);
     }
+}
+
+/// Writes the body of an unsigned `UInt64` frame-of-reference page. The body excludes the
+/// null header and stores `pmin`, `bw`, and LSB-first packed `value - pmin` deltas.
+pub(crate) fn encode_u64_for_body(
+    vals: &[u64],
+    nulls: Option<&Bitmap>,
+    start: usize,
+    out: &mut Vec<u8>,
+) {
+    if vals.is_empty() {
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.push(0);
+        return;
+    }
+    let mut pmin = u64::MAX;
+    let mut pmax = u64::MIN;
+    let mut any = false;
+    for (i, &v) in vals.iter().enumerate() {
+        if nulls.is_none_or(|b| b.is_set(start + i)) {
+            pmin = pmin.min(v);
+            pmax = pmax.max(v);
+            any = true;
+        }
+    }
+    if !any {
+        pmin = 0;
+        pmax = 0;
+    }
+    let bw = bit_width_u64(pmax - pmin);
+    out.extend_from_slice(&pmin.to_le_bytes());
+    out.push(bw);
+    let deltas: Vec<u64> = vals
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            if nulls.is_none_or(|b| b.is_set(start + i)) {
+                v.wrapping_sub(pmin)
+            } else {
+                0
+            }
+        })
+        .collect();
+    pack_u64_lanes(&deltas, bw, out);
+}
+
+/// Scoring weights shared by storage `Auto` selection and exchange selection.
+fn int_candidate_score(enc: PageEncoding, total: u64, profile: EncoderProfile) -> u64 {
+    if enc == PageEncoding::PforFastLanes1024 {
+        total.saturating_mul(97) / 100
+    } else if enc == PageEncoding::ForBitPack {
+        total.saturating_mul(98) / 100
+    } else if enc == PageEncoding::Rle && profile == EncoderProfile::FastQuery {
+        total.saturating_mul(103) / 100
+    } else {
+        total
+    }
+}
+
+/// Scores `candidates` over `sample_ranges` and returns the winning encoding together with its
+/// unweighted total encoded size. The first candidate wins exact ties.
+pub(crate) fn choose_int_candidate(
+    candidates: &[PageEncoding],
+    profile: EncoderProfile,
+    sample_ranges: &[(usize, usize)],
+    dict_overhead: u64,
+    mut measure: impl FnMut(PageEncoding, usize, usize) -> Result<usize, IoError>,
+) -> Result<(PageEncoding, u64), IoError> {
+    let mut best = candidates[0];
+    let mut best_total = u64::MAX;
+    let mut best_score = u64::MAX;
+    for &enc in candidates {
+        let mut total = if enc == PageEncoding::DictBitPack {
+            dict_overhead
+        } else {
+            0
+        };
+        for &(st, ln) in sample_ranges {
+            total += measure(enc, st, ln)? as u64;
+        }
+        let score = int_candidate_score(enc, total, profile);
+        if score < best_score {
+            best_score = score;
+            best_total = total;
+            best = enc;
+        }
+    }
+    Ok((best, best_total))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -950,47 +1048,30 @@ fn write_int_like_column(
             explicit_codec.unwrap_or(PageCodec::None),
         ),
         _ => {
-            let mut candidates: Vec<(PageEncoding, PageCodec)> = vec![
-                (
-                    PageEncoding::ForBitPack,
-                    explicit_codec.unwrap_or(PageCodec::None),
-                ),
-                (
-                    PageEncoding::PforFastLanes1024,
-                    explicit_codec.unwrap_or(PageCodec::None),
-                ),
-                (
-                    PageEncoding::DeltaBitPack,
-                    explicit_codec.unwrap_or(PageCodec::None),
-                ),
-                (PageEncoding::Rle, explicit_codec.unwrap_or(PageCodec::None)),
+            let mut candidates: Vec<PageEncoding> = vec![
+                PageEncoding::ForBitPack,
+                PageEncoding::PforFastLanes1024,
+                PageEncoding::DeltaBitPack,
+                PageEncoding::Rle,
             ];
             if !pfor_allowed {
-                candidates.retain(|&(enc, _)| enc != PageEncoding::PforFastLanes1024);
+                candidates.retain(|&enc| enc != PageEncoding::PforFastLanes1024);
             }
             if dict_codes.is_some() {
-                candidates.push((
-                    PageEncoding::DictBitPack,
-                    explicit_codec.unwrap_or(PageCodec::None),
-                ));
+                candidates.push(PageEncoding::DictBitPack);
             }
-            let mut best = (
-                PageEncoding::ForBitPack,
-                explicit_codec.unwrap_or(PageCodec::None),
-            );
-            let mut best_score = u64::MAX;
+            let codec = explicit_codec.unwrap_or(PageCodec::None);
             let dict_overhead = dict_vals.as_ref().map_or(0u64, |dv| {
                 (dv.len() * 8) as u64 * sample_ranges.len() as u64
                     / num_rows.div_ceil(page_rows).max(1) as u64
             });
             let mut buf = Vec::with_capacity(16 * 1024);
-            for &(enc, codec) in &candidates {
-                let mut total = if enc == PageEncoding::DictBitPack {
-                    dict_overhead
-                } else {
-                    0
-                };
-                for &(st, ln) in &sample_ranges {
+            let (chosen, _) = choose_int_candidate(
+                &candidates,
+                profile,
+                &sample_ranges,
+                dict_overhead,
+                |enc, st, ln| {
                     buf.clear();
                     encode_null_header(ln, nulls, st, &mut buf);
                     match enc {
@@ -1017,25 +1098,10 @@ fn write_int_like_column(
                     } else {
                         compress_page(&buf, codec, DEFAULT_ZSTD_LEVEL, None)?.len()
                     };
-                    total += sz as u64;
-                }
-                // Slight tie-break preferences for the frame-of-reference encodings, strongest
-                // for PFOR: its 1,024-lane decode vectorizes and outliers only cost patches.
-                let score = if enc == PageEncoding::PforFastLanes1024 {
-                    total.saturating_mul(97) / 100
-                } else if enc == PageEncoding::ForBitPack {
-                    total.saturating_mul(98) / 100
-                } else if enc == PageEncoding::Rle && profile == EncoderProfile::FastQuery {
-                    total.saturating_mul(103) / 100
-                } else {
-                    total
-                };
-                if score < best_score {
-                    best_score = score;
-                    best = (enc, codec);
-                }
-            }
-            best
+                    Ok(sz)
+                },
+            )?;
+            (chosen, codec)
         }
     };
 
@@ -1351,21 +1417,7 @@ pub fn write_u64_column(
             (PageEncoding::Plain, page_codec)
         } else {
             // FOR bitpack in unsigned domain.
-            let bw = bit_width_u64(pmax - pmin);
-            raw.extend_from_slice(&pmin.to_le_bytes());
-            raw.push(bw);
-            let deltas: Vec<u64> = slice
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| {
-                    if nulls.is_none_or(|b| b.is_set(page_start + i)) {
-                        v - pmin
-                    } else {
-                        0
-                    }
-                })
-                .collect();
-            pack_u64_lanes(&deltas, bw, &mut raw);
+            encode_u64_for_body(slice, nulls, page_start, &mut raw);
             (PageEncoding::ForBitPack, page_codec)
         };
         sink.push(out, &raw, enc, codec, len, pnulls, min_max)?;

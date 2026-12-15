@@ -41,15 +41,18 @@ use goose_exec::distributed::protocol::encode_profile_node;
 use goose_exec::distributed::protocol::encode_scalar;
 use goose_exec::distributed::protocol::encode_schema;
 use goose_exec::distributed::protocol::encode_sink_spec;
-use goose_io::ensure_wire_chunk_compression;
+use goose_io::ensure_wire_codecs;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::col_typed;
 use goose_ir::lit;
+use goose_vector::ChunkEncodeOptions;
+use goose_vector::WireColumnEncoding;
 use goose_vector::decode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk_compressed;
+use goose_vector::encode_row_vector_chunk_with_options;
 
 use super::goose_file::seed_batch;
 
@@ -74,7 +77,7 @@ pub fn fuzz_once(data: &[u8]) {
     let Some((&selector, payload)) = data.split_first() else {
         return;
     };
-    ensure_wire_chunk_compression();
+    ensure_wire_codecs();
     match selector % DECODERS {
         MESSAGE => {
             if let Ok(message) = WireMessage::decode(payload) {
@@ -148,8 +151,18 @@ pub fn corpus() -> Vec<Vec<u8>> {
 }
 
 fn build_corpus() -> Vec<Vec<u8>> {
-    ensure_wire_chunk_compression();
+    ensure_wire_codecs();
     let (schema, batch) = seed_batch(WIRE_SEED_ROWS);
+    let column_encoded = |forced_encoding: Option<WireColumnEncoding>, block_compress: bool| {
+        encode_row_vector_chunk_with_options(
+            std::slice::from_ref(&batch),
+            ChunkEncodeOptions {
+                column_encoding: true,
+                forced_encoding,
+                block_compress,
+            },
+        )
+    };
     let mut corpus = vec![
         framed(MESSAGE, WireMessage::ping().encode()),
         framed(
@@ -160,6 +173,23 @@ fn build_corpus() -> Vec<Vec<u8>> {
         framed(
             CHUNK,
             encode_row_vector_chunk_compressed(std::slice::from_ref(&batch)),
+        ),
+        framed(CHUNK, column_encoded(None, false)),
+        framed(
+            CHUNK,
+            column_encoded(Some(WireColumnEncoding::ForBitPack), false),
+        ),
+        framed(
+            CHUNK,
+            column_encoded(Some(WireColumnEncoding::DeltaBitPack), false),
+        ),
+        framed(
+            CHUNK,
+            column_encoded(Some(WireColumnEncoding::PforFastLanes1024), false),
+        ),
+        framed(
+            CHUNK,
+            column_encoded(Some(WireColumnEncoding::ForBitPack), true),
         ),
         framed(SCHEMA, encode_with(encode_schema, &schema)),
     ];

@@ -47,6 +47,41 @@ pub enum ShuffleWireCompression {
     Never,
 }
 
+/// Per-column integer encoding policy for exchange frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShuffleColumnEncoding {
+    /// Never emit column-encoded frames; decoders still accept them.
+    Off,
+    /// Emit column-encoded frames whenever the chunk-level compression gate is enabled.
+    #[default]
+    Auto,
+    /// Test/benchmark override: force `ForBitPack` on every eligible flat integer column.
+    ForceForBitPack,
+    /// Test/benchmark override: force `DeltaBitPack` on every eligible flat integer column.
+    ForceDeltaBitPack,
+    /// Test/benchmark override: force `PforFastLanes1024` on every eligible flat integer column.
+    ForcePforFastLanes1024,
+}
+
+impl ShuffleColumnEncoding {
+    /// Resolves this policy for a chunk whose wire-compression gate is `gate`.
+    pub fn chunk_options(self, gate: bool) -> (bool, Option<goose_vector::WireColumnEncoding>) {
+        if !gate {
+            return (false, None);
+        }
+        match self {
+            Self::Off => (false, None),
+            Self::Auto => (true, None),
+            Self::ForceForBitPack => (true, Some(goose_vector::WireColumnEncoding::ForBitPack)),
+            Self::ForceDeltaBitPack => (true, Some(goose_vector::WireColumnEncoding::DeltaBitPack)),
+            Self::ForcePforFastLanes1024 => (
+                true,
+                Some(goose_vector::WireColumnEncoding::PforFastLanes1024),
+            ),
+        }
+    }
+}
+
 /// Coordinator-selected inputs to split enumeration, shared by every stage participant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageSplitPolicy {
@@ -130,6 +165,7 @@ pub struct ExecutionConfig {
     pub stage_execution_mode: StageExecutionMode,
     pub shuffle_mode: ShuffleMode,
     pub shuffle_wire_compression: ShuffleWireCompression,
+    pub shuffle_column_encoding: ShuffleColumnEncoding,
     pub shuffle_uri: Option<String>,
     pub shuffle_credentials: Vec<goose_vector::WireGrantEntry>,
     /// Minimum number of object-store shuffle producer segments required before running
@@ -232,6 +268,7 @@ impl Default for ExecutionConfig {
             stage_execution_mode: StageExecutionMode::Auto,
             shuffle_mode: ShuffleMode::Auto,
             shuffle_wire_compression: ShuffleWireCompression::Auto,
+            shuffle_column_encoding: ShuffleColumnEncoding::Auto,
             shuffle_uri: None,
             shuffle_credentials: Vec::new(),
             object_store_coalesce_min_producers: 16,

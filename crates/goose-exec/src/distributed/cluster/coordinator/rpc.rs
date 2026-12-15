@@ -551,7 +551,8 @@ pub(super) fn build_outgoing_exchange_with_store(
         hash_buckets,
         object_store,
         wire_compression,
-    );
+    )
+    .with_shuffle_column_encoding(env.config.shuffle_column_encoding);
     out.stream_overlap = stream_overlap;
     out
 }

@@ -98,6 +98,7 @@ pub(super) fn sender(
     channel: ResultChannel,
     cancelled: Arc<AtomicBool>,
     pool: Arc<MemoryPool>,
+    column_encoding_policy: crate::ShuffleColumnEncoding,
 ) -> RootOutput {
     let channel = Mutex::new(channel);
     Arc::new(move |batch| {
@@ -115,7 +116,15 @@ pub(super) fn sender(
                 if slice.active_rows() == 0 {
                     break None;
                 }
-                let workspace = GooseFrame::encode_workspace_bound(&slice).saturating_add(8);
+                let (column_encoding, forced_encoding) = column_encoding_policy.chunk_options(true);
+                let workspace = GooseFrame::encode_workspace_bound_with_options(
+                    &slice,
+                    goose_vector::FrameEncodeOptions {
+                        column_encoding,
+                        forced_encoding,
+                    },
+                )
+                .saturating_add(8);
                 // A dictionary may own large unused values even in a small
                 // logical slice. Narrow the slice before allocating its frame.
                 if count > 1 && workspace > 8 * TARGET_BYTES {
@@ -129,7 +138,12 @@ pub(super) fn sender(
                     count = count.div_ceil(2);
                     continue;
                 }
-                let mut encoder = RowVectorChunkEncoder::default();
+                let mut encoder =
+                    RowVectorChunkEncoder::with_options(goose_vector::ChunkEncodeOptions {
+                        column_encoding,
+                        forced_encoding,
+                        block_compress: false,
+                    });
                 encoder.try_push(&slice).map_err(ExecError::from_vector)?;
                 charge.try_resize(encoder.capacity_bytes())?;
                 let compress = charge
@@ -260,6 +274,7 @@ mod tests {
                 ResultChannel::Tcp(worker),
                 Arc::default(),
                 MemoryPool::new(1 << 20),
+                crate::ShuffleColumnEncoding::Off,
             );
             let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
             let batch = RowVector::new(
@@ -307,7 +322,12 @@ mod tests {
                 vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), 32))],
             )
             .unwrap();
-            let send = sender(ResultChannel::Tcp(worker), flag, MemoryPool::new(1 << 20));
+            let send = sender(
+                ResultChannel::Tcp(worker),
+                flag,
+                MemoryPool::new(1 << 20),
+                crate::ShuffleColumnEncoding::Off,
+            );
             send(batch.clone()).unwrap();
             sent.send(()).unwrap();
             send(batch).unwrap_err().code

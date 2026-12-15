@@ -17,6 +17,7 @@
 pub mod catalog;
 pub mod codec;
 pub mod encoding;
+pub mod exchange;
 pub mod fsst;
 pub mod paged;
 pub mod predicate;

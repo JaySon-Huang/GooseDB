@@ -76,6 +76,11 @@ pub enum ShuffleMetric {
     ObjectPutUnder500ms,
     ObjectPutSlow,
     ObjectReadWaitNs,
+    ColumnEncodedColumns,
+    ColumnRawBytes,
+    ColumnEncodedBytes,
+    ColumnEncodeCpuNs,
+    ColumnDecodeCpuNs,
 }
 
 impl ShuffleMetric {
@@ -123,6 +128,11 @@ impl ShuffleMetric {
         Self::ObjectPutUnder500ms,
         Self::ObjectPutSlow,
         Self::ObjectReadWaitNs,
+        Self::ColumnEncodedColumns,
+        Self::ColumnRawBytes,
+        Self::ColumnEncodedBytes,
+        Self::ColumnEncodeCpuNs,
+        Self::ColumnDecodeCpuNs,
     ];
 
     /// Display each observation once, on the side that performed the work.
@@ -150,6 +160,7 @@ impl ShuffleMetric {
                 | ObjectGetUnder100ms
                 | ObjectGetUnder500ms
                 | ObjectGetSlow
+                | ColumnDecodeCpuNs
         )
     }
 
@@ -197,18 +208,23 @@ impl ShuffleMetric {
             Self::ObjectPutUnder500ms => "object_put_100_to_500_ms",
             Self::ObjectReadWaitNs => "object_read_wait_ns",
             Self::ObjectPutSlow => "object_put_at_least_500_ms",
+            Self::ColumnEncodedColumns => "column_encoded_columns",
+            Self::ColumnRawBytes => "column_raw_bytes",
+            Self::ColumnEncodedBytes => "column_encoded_bytes",
+            Self::ColumnEncodeCpuNs => "column_encode_cpu_ns",
+            Self::ColumnDecodeCpuNs => "column_decode_cpu_ns",
             Self::UnavailableCpuSamples => "unavailable_cpu_samples",
         }
     }
 }
 
 pub type ShuffleCounters = BTreeMap<ShuffleMetric, u64>;
-// Bound both live peer handles and the ClearJob payload. Eight dense edges encode
+// Bound both live peer handles and the ClearJob payload. Seven dense edges encode
 // to less than 16 KiB of JSON even with every counter set to u64::MAX. The cap
 // admits an edge to every peer of a 256-worker exchange with headroom for the
 // coordinator and concurrent exchanges.
 pub(crate) const MAX_PEERS: usize = 512;
-const PER_EXCHANGE: usize = 8;
+const PER_EXCHANGE: usize = 7;
 pub(crate) const HASH_SAMPLE: usize = 256;
 
 fn admit<T>(edges: &BTreeMap<ShuffleEdge, T>, edge: ShuffleEdge) -> bool {

@@ -107,7 +107,7 @@ producer side
          flat integer column? policy enabled? codec installed?
            yes -> choose encoding, write COL_ENC_FOR / COL_ENC_DELTA / COL_ENC_PFOR body
            no  -> write current COL_ENC_FLAT / CONSTANT / DICTIONARY
-    -> RowVectorChunkEncoder::finish_with_options
+    -> RowVectorChunkEncoder::finish_maybe_compressed
          optional chunk-level LZ4 (existing WireChunkCompression)
     -> MuxShuffleChunk | packed object-store segment | StageResultBatch
 
@@ -157,6 +157,22 @@ Decoding reuses the storage body parsers (`for_bitpack_header`, `decode_i64_delt
 
 Because `ColumnEncoded` bodies do not carry a null-header byte, the frame decoder supplies the frame's null bitmap to the codec and constructs the output `Vector` with that bitmap. No lossy conversion is allowed: `TimestampMicros` skips encoding when the nanosecond conversion used by storage would overflow (same condition as `write_paged_column`), and `Decimal128` skips encoding unless every non-null coefficient fits in `i64` (same predicate as storage).
 
+Chunk framing gets one additive flag and an 8-byte hint when column encoding is enabled (`RowVectorChunkEncoder::with_options`), because a column-encoded body expands into owned vectors on decode and a chunk's compressed payload hides frame metadata before decompression:
+
+```text
+COLUMN_ENCODED_CHUNK_FLAG = 0x4000_0000
+
+uncompressed: [batch_count | COLUMN_ENCODED_CHUNK_FLAG: u32 LE]
+              [decoded_column_bytes: u64 LE]
+              [frame_len: u32 LE][GooseFrame] ...
+
+compressed:   [batch_count | COLUMN_ENCODED_CHUNK_FLAG | COMPRESSED_CHUNK_FLAG: u32 LE]
+              [decoded_column_bytes: u64 LE]
+              [uncompressed_len: u32 LE][compressed frames]
+```
+
+The hint is the sum over encoded columns of `nominal_byte_width × rows + null_bitmap_words × 8 + rows × 16` (decode scratch bound), accumulated from `FrameEncodeStats`. Chunks built without column encoding keep the existing 4-byte header and open at frame offset 0; chunks built with `column_encoding` enabled always carry the flag and hint, even when a batch ends up flat. The mux single-frame fast path intentionally does not match the flagged header, so those chunks use the normal `Bytes` path. `row_vector_chunk_decode_reservation` includes the hint, and frame mounting enforces the same formula per encoded column against the remaining hint, rejecting an understated hint (or an encoded column smuggled into a chunk without the flag) as `data_corruption` before `codec.decode` allocates the owned vector.
+
 ### 3) Codec selection
 
 Selection is per column and runs inside `GooseFrame::try_encode_batch_into` only when column encoding is requested for the frame and a wire column codec is installed.
@@ -166,10 +182,10 @@ Selection is per column and runs inside `GooseFrame::try_encode_batch_into` only
 3. Columns smaller than a minimum batch size (64 rows) or columns with no eligible encoding are left `FLAT`.
 4. For the remaining columns the codec evaluates candidates on at most three sampled ranges of at most 4,096 rows using the same first/middle/last rule as `sample_page_ranges`. `PforFastLanes1024` is a candidate only when the sample holds at least 1,024 rows.
 5. Candidate scores are the encoded body sizes with the storage tie-break weights (`PforFastLanes1024` 0.97, `ForBitPack` 0.98; earlier enum order on exact ties). This keeps storage `Auto` and exchange selection identical for the same column data; the storage scoring loop is factored into a shared helper with an explicit candidate set.
-6. The winning encoding is applied to the entire column once. The encoded result is accepted only when `encoded_body_len × 8 <= flat_value_bytes × 7`, i.e. at least 12.5% smaller than the current flat value bytes, and when the body fits the frame limits. Otherwise the encoder falls back to `COL_ENC_FLAT`. The final check protects against sampling error on small or heterogeneous batches.
+6. The winning encoding is applied to the entire column once. The encoded result is accepted only when `encoded_body_len × 8 <= flat_value_bytes × 7`, i.e. at least 12.5% smaller than the current flat value bytes, and when the body fits the frame limits. Otherwise the encoder falls back to `COL_ENC_FLAT`. The final check protects against sampling error on small or heterogeneous batches. Forced modes bypass `choose` and this acceptance threshold (they still require the codec and the chunk-level gate).
 7. Selection is deterministic: fixed sample ranges, fixed candidate order, and fixed weights. The same `RowVector` always produces the same frame bytes.
 
-Selection cost is bounded by encoding at most three sample ranges per column per frame; the final encode happens once for the chosen candidate. Sample scratch is bounded per column (at most three 4,096-row slices and two candidate scratch buffers) and will be included in `GooseFrame::encode_workspace_bound` so memory admission covers the transient allocation.
+Selection encodes at most three sample ranges per candidate per column per frame; the final encode happens once for the chosen candidate. Types stored narrower than `i64` (and `TimestampMicros`) are normalized once per selection attempt, bounded by `rows × 24` bytes per column; sample scratch and the normalization buffer are included in `GooseFrame::encode_workspace_bound_with_options` so memory admission covers the transient allocation.
 
 ### 4) Codec ownership and injection
 
@@ -187,9 +203,9 @@ The trait is installed and resolved through the same `GlobalContext` extension m
 
 `goose-format` adds a public exchange facade (for example `goose_format::exchange`) exposing:
 
-- `choose_i64_encoding` — the shared candidate scorer restricted to the three exchange encodings;
-- `encode_i64_body` — writes one of the three bodies into a caller-provided `Vec<u8>`;
-- `decode_i64_body` — validates and decodes one body into a `goose_vector::Vector` using the matching `IntLikeKind`.
+- `choose_encoding` — the shared candidate scorer restricted to the three exchange encodings;
+- `encode_column` — writes one of the three bodies into a caller-provided `Vec<u8>`;
+- `decode_column` — validates and decodes one body into a `goose_vector::Vector` using the matching `IntLikeKind` (including `UInt64` FOR and `NarrowDecimal`).
 
 The existing private page body functions are moved behind this facade (visibility changes only), and `write_int_like_column` calls the same scorer so storage and exchange scores cannot drift.
 
@@ -197,15 +213,15 @@ The existing private page body functions are moved behind this facade (visibilit
 
 ### 5) Chunk integration and policy
 
-`RowVectorChunkEncoder` gains an explicit options value, for example `ChunkEncodeOptions { column_encoding: bool, block_compress: bool }`, and a constructor or setter that records it before batches are pushed. `finish_maybe_compressed(compress)` remains as a compatibility wrapper with `column_encoding = false`; the per-batch encoding happens during `try_push`, so the option must be present when batches are pushed.
+`RowVectorChunkEncoder` gains an explicit options value, `ChunkEncodeOptions { column_encoding: bool, forced_encoding: Option<WireColumnEncoding>, block_compress: bool }`, and `with_options` records it before batches are pushed. `RowVectorChunkEncoder::default()` and `finish_maybe_compressed(compress)` keep `column_encoding = false`; the per-batch encoding happens during `try_push`, so the option must be present when batches are pushed.
 
 Call sites:
 
 | Call site | `column_encoding` | `block_compress` |
 | --- | --- | --- |
 | `distributed/shuffle/writer.rs` (`DriverShuffleWriter::flush`) | same predicate as current `compress` (`should_compress_bucket(bucket)` plus admission) | current `compress` |
-| `distributed/result_stream.rs` | current memory-based `compress` gate | current `compress` |
-| `distributed/inbox.rs` (`drain_exchange`) | `true`, as today's `finish_maybe_compressed(true)` | `true` |
+| `distributed/result_stream.rs` | configured policy (`auto`/forced; `off` disables) | current memory-based `compress` gate |
+| `distributed/inbox.rs` (`drain_exchange`) | configured worker policy (default `auto`), as today's `finish_maybe_compressed(true)` | `true` |
 | `distributed/retained.rs` | `false` | `false` |
 | `serialize.rs` helpers | `encode_row_vector_chunk` false / `try_encode_row_vector_chunk_compressed` true | same as column encoding |
 | `goose-io/src/spill.rs` | `false` in phase 1 | existing spill block compression unchanged |
@@ -222,20 +238,23 @@ A new setting `shuffle_column_encoding` controls the feature:
 | `off` | Never emit encoded columns; decoders still accept them. Kill switch. |
 | `for` / `delta` / `pfor` | Test and benchmark overrides: force the named encoding on every eligible column instead of running selection. They still require the chunk-level compression gate to be enabled and are not intended for production. |
 
+`Auto` is the default setting; operators can set `GOOSE_SHUFFLE_COLUMN_ENCODING=off` (or `--shuffle-column-encoding off`) as an immediate emission kill switch.
+
 The setting follows the existing `ShuffleWireCompression` plumbing: `ExecutionConfig` in `goose-exec`, `ControlPlaneConfig` in `goose-control`, `OutgoingExchange` on the wire, CLI flag `--shuffle-column-encoding`, and environment variable `GOOSE_SHUFFLE_COLUMN_ENCODING`. The `OutgoingExchange` field is serialized beside the existing `wire_compression` byte.
 
 Chunk-level LZ4 remains layered after column encoding and keeps its existing “strictly smaller” check. A mixed chunk can still contain string or dictionary columns that benefit from LZ4. Skipping LZ4 for fully column-encoded chunks is left to measurement after telemetry exists (see Open Questions).
 
 ### 6) Decode path and memory accounting
 
-`GooseFrame::mount_slab_inner` dispatches tags 4–6 to `wire_column_codec().decode(...)`. The body slice is validated with `BodyMount::claim_region` before the codec sees it. Encoded columns return owned `Vector`s (`FlatVector` with owned `AlignedBuffer`s); non-encoded columns stay zero-copy views into the received slab. Mixed frames are supported.
+`GooseFrame::mount_slab_inner` dispatches tags 4–6 to `wire_column_codec().decode(...)`. The body slice is validated with `BodyMount::claim_region` before the codec sees it, and decoding consumes the chunk hint budget (section 2) before allocating. Encoded columns return owned `Vector`s (`FlatVector` with owned `AlignedBuffer`s); non-encoded columns stay zero-copy views into the received slab. Mixed frames are supported.
 
-Two budget helpers must be updated so receivers reserve memory before decoding:
+Decode reservation helpers use the chunk hint rather than parsing compressed frame metadata:
 
-- `row_vector_chunk_decode_reservation` in `serialize.rs` currently estimates `data.len() + decoded × 3 + batch_count × RowVector`. Extend it with a bounded pre-scan of frame headers and column metadata that sums the decoded logical size (including null bitmaps) of encoded columns. The pre-scan is bounds-checked and returns `VectorError::data_corruption` on malformed metadata instead of allocating.
-- `RowVectorChunkEncoder::try_push_bounded` uses a `5 × encoded_len` peak heuristic. Replace the heuristic with the same decoded-size estimate so a consumer's decode budget reflects encoded columns before it mounts a chunk.
+- `row_vector_chunk_decode_reservation` in `serialize.rs` keeps `data.len() + decoded × 3 + batch_count × RowVector` and adds the validated `decoded_column_bytes` hint.
+- `RowVectorChunkEncoder::try_push_bounded` keeps its `5 × encoded_len` peak heuristic and adds the accumulated `column_decoded_bytes` hint so a consumer's decode budget reflects encoded columns before it mounts a chunk.
+- `Rows` with encoded columns are bounded by the per-column budget check (`nominal_byte_width × rows + null bitmap bytes + rows × 16`); an understated hint fails closed with `data_corruption` before the owned allocation.
 
-Existing logical-byte caps remain: `mount_slab_inner` charges `nominal_byte_width × num_rows` per column against `MAX_FRAME_LOGICAL_BYTES` before reading the encoding tag, and `MAX_FRAME_ROWS` bounds row counts. Decode scratch (for example `tmp_u64`/`tmp_i64` in `PageDecodeScratch`) is bounded by the frame row count and stays on the receiver's existing scratch path; decoded output buffers are owned by the returned `Vector` and are accounted in the reservation rather than the thread-local scratch.
+Existing logical-byte caps remain: `mount_slab_inner` charges `nominal_byte_width × num_rows` per column against `MAX_FRAME_LOGICAL_BYTES` before reading the encoding tag, and `MAX_FRAME_ROWS` bounds row counts. Decode scratch (for example `tmp_u64`/`tmp_i64` in `PageDecodeScratch`) is bounded by the frame row count and stays on the receiver's existing scratch path; decoded output buffers are owned by the returned `Vector` and are accounted in the reservation rather than the thread-local scratch. `decode_row_vector_chunk_with_stats` returns the accumulated column-decode CPU alongside the mounted batches for the shuffle metrics.
 
 `GooseFrame::mount_slab_trusted` (spill reload) uses the same dispatch, so existing spill files stay readable and future spill encoding would not need a separate decoder.
 
@@ -253,14 +272,14 @@ Extend `ShuffleMetric` in `crates/goose-exec/src/metrics/shuffle.rs` with column
 - `ColumnEncodedColumns` — number of columns emitted with tags 4–6;
 - `ColumnRawBytes` — flat value bytes of those columns before encoding;
 - `ColumnEncodedBytes` — encoded body bytes after encoding;
-- `ColumnEncodeCpuNs` and `ColumnDecodeCpuNs` — CPU time attributed to codec selection/encoding and decode.
+- `ColumnEncodeCpuNs` and `ColumnDecodeCpuNs` — thread CPU time attributed to codec selection/encoding and decode, measured around those calls when the CPU clock is available.
 
-Existing `RawBytes`, `EncodedBytes`, `CompressCpuNs`, and `DecodeCpuNs` continue to describe the whole chunk. The new counters make the actual ratio and CPU trade-off visible per shuffle edge and are used to validate the rollout and the threshold.
+Existing `RawBytes`, `EncodedBytes`, `CompressCpuNs`, and `DecodeCpuNs` continue to describe the whole chunk. The new counters make the actual ratio and CPU trade-off visible per shuffle edge and are used to validate the rollout and the threshold. The console shuffle heatmap treats the two new CPU counters as time-series keys like the existing `*_cpu_ns` fields.
 
 ### 9) Compatibility and invariants
 
-- `GSF1` version, `flags`, and reserved fields stay unchanged. New column tags are additive; old readers reject them with `Unknown column encoding` as they already do for unknown tags.
-- When emission is introduced, bump `WORKER_LAYOUT` from its current value to the next tag (and serialize the new `OutgoingExchange` policy field beside `wire_compression`). `Ping`, `Pong`, and `OpenJob` layout checks then reject mixed-version coordinator/worker pairs at handshake with `Incompatible worker layout`, matching how earlier layout changes were handled. All participants must come from the same build, as today.
+- `GSF1` version, `flags`, and reserved fields stay unchanged. New column tags are additive; old readers reject them with `Unknown column encoding` as they already do for unknown tags. The chunk header `COLUMN_ENCODED_CHUNK_FLAG` bit is also additive; old chunk readers reject the flagged header.
+- `WORKER_LAYOUT` moves from `X3MD` to `X3ME` and the new `OutgoingExchange.shuffle_column_encoding` policy field is serialized beside `wire_compression`. `Ping`, `Pong`, and `OpenJob` layout checks then reject mixed-version coordinator/worker pairs at handshake with `Incompatible worker layout`, matching how earlier layout changes were handled. All participants must come from the same build, as today.
 - Decoded columns preserve data type, values, null mask, column order, and schema exactly; row-wise differential parity must pass for all modes.
 - Deterministic selection guarantees byte-identical chunks for identical inputs across attempts and retries.
 - Storage invariants are untouched: `.goose` compatibility corpus and page encoding tests must remain byte-identical.
@@ -270,8 +289,8 @@ Existing `RawBytes`, `EncodedBytes`, `CompressCpuNs`, and `DecodeCpuNs` continue
 ## Rollout Plan
 
 - **Phase A — format and codec foundation.** Add the `goose-format` exchange facade and shared selection helper; add `WireColumnEncoding`/`WireColumnCodec` and `FormatWireColumnCodec`; add frame tags, body encode/decode, validation, and unit/fuzz tests. Encoder remains disabled outside tests; no wire message changes.
-- **Phase B — exchange integration.** Add `ChunkEncodeOptions`, selection threshold, and the new call-site options; add `shuffle_column_encoding` config, `OutgoingExchange` field, `WORKER_LAYOUT` bump, and shuffle metrics. Ship with `auto` selectable and `off` as the default kill switch.
-- **Phase C — validation and default.** Run multi-node parity, object-store and direct-TCP benchmarks, and the TPC-H integer-column benchmark gates. Once the gates pass, flip the default to `auto` and document `--shuffle-column-encoding` / `GOOSE_SHUFFLE_COLUMN_ENCODING`.
+- **Phase B — exchange integration.** Add `ChunkEncodeOptions`, selection threshold, and the new call-site options; add `shuffle_column_encoding` config, `OutgoingExchange` field, `WORKER_LAYOUT` bump, and shuffle metrics. Ship with `auto` as the default and `off` as the kill switch.
+- **Phase C — validation and tuning.** Run multi-node parity, object-store and direct-TCP benchmarks, and the TPC-H integer-column benchmark gates; adjust the threshold or rollout default if telemetry shows a regression. Operators can set `--shuffle-column-encoding off` / `GOOSE_SHUFFLE_COLUMN_ENCODING=off` immediately.
 - **Follow-ups (separate changes).** Consider enabling the same encodings for spill batches; evaluate skipping LZ4 on fully column-encoded chunks; consider `Rle` for long-run columns after its own benchmark gate.
 
 ## Validation Strategy

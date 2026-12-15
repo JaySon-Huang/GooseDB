@@ -20,6 +20,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use goose_ir::Partitioning;
+use goose_vector::ChunkEncodeOptions;
 use goose_vector::RowVector;
 use goose_vector::RowVectorChunkEncoder;
 use parking_lot::Mutex;
@@ -67,10 +68,31 @@ pub(super) fn decode_windows(limit: usize) -> usize {
     (limit / 4 / DECODE_WINDOW_BYTES).max(1)
 }
 
-#[derive(Default)]
 struct Chunk {
     encoder: RowVectorChunkEncoder,
     rows: usize,
+    options: ChunkEncodeOptions,
+}
+
+impl Default for Chunk {
+    fn default() -> Self {
+        Self::new(ChunkEncodeOptions::default())
+    }
+}
+
+impl Chunk {
+    fn new(options: ChunkEncodeOptions) -> Self {
+        Self {
+            encoder: RowVectorChunkEncoder::with_options(options),
+            rows: 0,
+            options,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.encoder = RowVectorChunkEncoder::with_options(self.options);
+        self.rows = 0;
+    }
 }
 
 #[derive(Clone)]
@@ -594,6 +616,18 @@ impl StreamingShuffle<'_> {
         self.pool.available_bytes() / bytes.max(1)
     }
 
+    pub(super) fn chunk_encode_options(&self, bucket: usize) -> ChunkEncodeOptions {
+        let (column_encoding, forced_encoding) = self
+            .exchange
+            .shuffle_column_encoding
+            .chunk_options(self.should_compress_bucket(bucket));
+        ChunkEncodeOptions {
+            column_encoding,
+            forced_encoding,
+            block_compress: false,
+        }
+    }
+
     fn should_compress_bucket(&self, bucket: usize) -> bool {
         match self.exchange.wire_compression {
             crate::ShuffleWireCompression::Always => true,
@@ -661,7 +695,9 @@ impl StreamingShuffle<'_> {
             _key_charge: key_charge,
             shuffle: self,
             hash_scratch: None,
-            chunks: (0..self.num_buckets).map(|_| Chunk::default()).collect(),
+            chunks: (0..self.num_buckets)
+                .map(|bucket| Chunk::new(self.chunk_encode_options(bucket)))
+                .collect(),
             charge: MemoryReservation::new(Some(self.pool.clone()), "Shuffle writer"),
         }
     }

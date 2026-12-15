@@ -517,10 +517,17 @@ impl DriverShuffleWriter<'_> {
             };
             let previous = self.chunks[bucket].encoder.capacity_bytes();
             let held = self.charge.bytes();
+            let encode_options = self.chunks[bucket].options;
             // A growing Vec may temporarily own a second copy of its old allocation.
-            let workspace = goose_vector::GooseFrame::encode_workspace_bound(&piece)
-                .saturating_add(previous)
-                .saturating_add(8);
+            let workspace = goose_vector::GooseFrame::encode_workspace_bound_with_options(
+                &piece,
+                goose_vector::FrameEncodeOptions {
+                    column_encoding: encode_options.column_encoding,
+                    forced_encoding: encode_options.forced_encoding,
+                },
+            )
+            .saturating_add(previous)
+            .saturating_add(8);
             let mut encoding = s.codec_workspace.as_ref().map(RwLock::read);
             if let Err(error) = self.charge.try_grow(workspace) {
                 drop(encoding);
@@ -581,7 +588,7 @@ impl DriverShuffleWriter<'_> {
             }
             if !accepted && chunk.rows == 0 {
                 // The failed trial may have grown the empty encoder.
-                chunk.encoder = RowVectorChunkEncoder::default();
+                chunk.reset();
             }
             self.charge
                 .try_resize(held - previous + chunk.encoder.capacity_bytes())
@@ -610,7 +617,8 @@ impl DriverShuffleWriter<'_> {
         if self.chunks[bucket].rows == 0 {
             return Ok(());
         }
-        let encoder = std::mem::take(&mut self.chunks[bucket]).encoder;
+        let next_options = s.chunk_encode_options(bucket);
+        let encoder = std::mem::replace(&mut self.chunks[bucket], Chunk::new(next_options)).encoder;
         let capacity = encoder.capacity_bytes();
         let mut charge = MemoryReservation::new(Some(s.pool.clone()), "Shuffle frame");
         charge
@@ -622,26 +630,36 @@ impl DriverShuffleWriter<'_> {
                 .try_grow(encoder.encoded_bytes().saturating_mul(3))
                 .is_ok();
         let raw_bytes = encoder.encoded_bytes();
+        let column_encoded_columns = encoder.column_encoded_columns();
+        let column_raw_bytes = encoder.column_raw_bytes();
+        let column_encoded_bytes = encoder.column_encoded_bytes();
+        let column_encode_cpu_ns = encoder.column_encode_cpu_ns();
         let peer = s.encoding.get(bucket);
         let started = peer.and_then(|_| shuffle::cpu_now());
         let bytes = encoder.finish_maybe_compressed(compress);
         if let Some(peer) = peer {
-            shuffle::record(
-                peer,
-                &[
-                    (M::EncodedFrames, 1),
-                    (M::RawBytes, raw_bytes as u64),
-                    (M::EncodedBytes, bytes.len() as u64),
-                    shuffle::cpu_delta(
-                        if compress {
-                            M::CompressCpuNs
-                        } else {
-                            M::EncodeCpuNs
-                        },
-                        started,
-                    ),
-                ],
-            );
+            let mut counters = vec![
+                (M::EncodedFrames, 1),
+                (M::RawBytes, raw_bytes as u64),
+                (M::EncodedBytes, bytes.len() as u64),
+                shuffle::cpu_delta(
+                    if compress {
+                        M::CompressCpuNs
+                    } else {
+                        M::EncodeCpuNs
+                    },
+                    started,
+                ),
+            ];
+            if column_encoded_columns > 0 {
+                counters.push((M::ColumnEncodedColumns, column_encoded_columns));
+                counters.push((M::ColumnRawBytes, column_raw_bytes));
+                counters.push((M::ColumnEncodedBytes, column_encoded_bytes));
+                if let Some(ns) = column_encode_cpu_ns {
+                    counters.push((M::ColumnEncodeCpuNs, ns));
+                }
+            }
+            shuffle::record(peer, &counters);
         }
         charge
             .try_resize(bytes.capacity())

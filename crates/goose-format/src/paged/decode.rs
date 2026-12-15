@@ -187,6 +187,80 @@ fn decode_i64_delta_to_vec(
     Ok(())
 }
 
+/// Decodes an exchange integer column body (no page null header) into its typed vector.
+pub(crate) fn decode_exchange_i64_body(
+    encoding: PageEncoding,
+    body: &[u8],
+    num_rows: usize,
+    kind: IntLikeKind,
+    nulls: Option<Bitmap>,
+) -> Result<Vector, IoError> {
+    match encoding {
+        PageEncoding::ForBitPack => {
+            let (min_v, bw, packed) = for_bitpack_header(body, num_rows)?;
+            let values = ForBitPackValues {
+                min_v,
+                bw,
+                packed,
+                rows: None,
+            };
+            kind.vector_from_fill(num_rows, nulls, &values)
+        }
+        PageEncoding::DeltaBitPack => {
+            let mut tmp_u64 = Vec::new();
+            let mut out = Vec::new();
+            decode_i64_delta_to_vec(body, num_rows, &mut tmp_u64, &mut out)?;
+            Ok(kind.vector_from_i64(&out, nulls))
+        }
+        PageEncoding::PforFastLanes1024 => decode_pfor_to_vector(body, num_rows, kind, nulls),
+        _ => exn::bail!(IoError::data_corruption(
+            "Unsupported exchange integer encoding"
+        )),
+    }
+}
+
+fn decode_u64_for_body(
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<Bitmap>,
+) -> Result<Vector, IoError> {
+    if body.len() < 9 {
+        exn::bail!(IoError::data_corruption("Truncated UInt64 FOR page"));
+    }
+    let min_v = u64::from_le_bytes(body[0..8].try_into().unwrap());
+    let bw = body[8];
+    if bw > 64 {
+        exn::bail!(IoError::data_corruption("Invalid UInt64 FOR bit width"));
+    }
+    check_packed_bytes(body.len(), 9, num_rows, bw)?;
+    let mut tmp_u64 = Vec::new();
+    unpack_u64_lanes(&body[9..], num_rows, bw, &mut tmp_u64);
+    let mut b = MutableBuffer::<u64>::with_capacity(num_rows);
+    b.resize(num_rows, 0);
+    for (d, &delta) in b.iter_mut().zip(tmp_u64.iter()) {
+        *d = min_v.wrapping_add(delta);
+    }
+    Ok(Vector::Flat(FlatVector::UInt64 {
+        values: b.freeze(),
+        nulls,
+    }))
+}
+
+/// Decodes an exchange `UInt64` column body (no page null header) into its vector.
+pub(crate) fn decode_exchange_u64_body(
+    encoding: PageEncoding,
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<Bitmap>,
+) -> Result<Vector, IoError> {
+    if encoding != PageEncoding::ForBitPack {
+        exn::bail!(IoError::data_corruption(
+            "Unsupported exchange UInt64 encoding"
+        ));
+    }
+    decode_u64_for_body(body, num_rows, nulls)
+}
+
 fn decode_i64_rle_to_vec(
     body: &[u8],
     num_rows: usize,
@@ -626,25 +700,7 @@ pub fn decode_v2_page(
         }
         PageEncoding::ForBitPack => {
             if field.data_type == DataType::UInt64 {
-                if body.len() < 9 {
-                    exn::bail!(IoError::data_corruption("Truncated UInt64 FOR page"));
-                }
-                let min_v = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                let bw = body[8];
-                if bw > 64 {
-                    exn::bail!(IoError::data_corruption("Invalid UInt64 FOR bit width"));
-                }
-                check_packed_bytes(body.len(), 9, num_rows, bw)?;
-                unpack_u64_lanes(&body[9..], num_rows, bw, &mut scratch.tmp_u64);
-                let mut b = MutableBuffer::<u64>::with_capacity(num_rows);
-                b.resize(num_rows, 0);
-                for (d, &delta) in b.iter_mut().zip(scratch.tmp_u64.iter()) {
-                    *d = min_v.wrapping_add(delta);
-                }
-                return Ok(Vector::Flat(FlatVector::UInt64 {
-                    values: b.freeze(),
-                    nulls,
-                }));
+                return decode_u64_for_body(body, num_rows, nulls);
             }
             let kind = int_kind
                 .ok_or_else(|| IoError::data_corruption("ForBitPack page on non-integer type"))?;

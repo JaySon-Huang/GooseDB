@@ -102,11 +102,13 @@ export interface ShuffleMatrixModel {
 const TIME_NS_KEYS = [
   "encode_cpu_ns",
   "compress_cpu_ns",
+  "column_encode_cpu_ns",
   "send_cpu_ns",
   "pull_send_cpu_ns",
   "receive_cpu_ns",
   "pull_receive_cpu_ns",
   "decode_cpu_ns",
+  "column_decode_cpu_ns",
   "pull_read_ns",
   "credit_wait_ns",
   "input_wait_ns",

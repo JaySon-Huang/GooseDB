@@ -75,11 +75,18 @@ impl ReceivedChunk {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn mount(&self) -> exn::Result<Vec<RowVector>, ExecError> {
+        self.mount_with_stats().map(|(batches, _)| batches)
+    }
+
+    pub(super) fn mount_with_stats(&self) -> exn::Result<(Vec<RowVector>, Option<u64>), ExecError> {
         match self {
-            Self::Bytes(bytes) => decode_row_vector_chunk(bytes).map_err(ExecError::from_vector),
-            Self::Frame(slab) => goose_vector::GooseFrame::mount_slab(slab.clone())
-                .map(|batch| vec![batch])
+            Self::Bytes(bytes) => decode_row_vector_chunk_with_stats(bytes)
+                .map(|(batches, stats)| (batches, stats.column_decode_cpu_ns))
+                .map_err(ExecError::from_vector),
+            Self::Frame(slab) => goose_vector::GooseFrame::mount_slab_with_stats(slab.clone())
+                .map(|(batch, stats)| (vec![batch], stats.column_decode_cpu_ns))
                 .map_err(ExecError::from_vector),
         }
     }
@@ -239,9 +246,13 @@ impl Entry {
                 let reserve = decode.saturating_add(wire);
                 arbiter.retry(|| workspace.try_resize(reserve), check_cancelled)?;
                 let start = peer.as_ref().and_then(|_| shuffle::cpu_now());
-                let batches = bytes.mount()?;
+                let (batches, column_decode_cpu_ns) = bytes.mount_with_stats()?;
                 if let Some(peer) = &peer {
-                    shuffle::record(peer, &[shuffle::cpu_delta(M::DecodeCpuNs, start)]);
+                    let mut counters = vec![shuffle::cpu_delta(M::DecodeCpuNs, start)];
+                    if let Some(ns) = column_decode_cpu_ns {
+                        counters.push((M::ColumnDecodeCpuNs, ns));
+                    }
+                    shuffle::record(peer, &counters);
                 }
                 drop(input);
                 for batch in batches.into_iter().filter(|b| b.num_rows != 0) {

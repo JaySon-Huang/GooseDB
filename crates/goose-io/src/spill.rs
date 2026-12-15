@@ -155,7 +155,7 @@ impl DiskSpillRuntime {
     /// Creates a new isolated per-query spill runtime under `spill_root` (typically
     /// `<scratch_dir>/spill`). Does not touch disk until `create_spill_file` is called.
     pub fn new(spill_root: impl Into<PathBuf>) -> Self {
-        crate::storage_provider::ensure_wire_chunk_compression();
+        crate::storage_provider::ensure_wire_codecs();
         let dir = spill_root
             .into()
             .join(format!("{SPILL_DIR_PREFIX}{}", crate::new_run_id()));

@@ -28,6 +28,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 use exn::Exn;
+use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::IrError;
@@ -37,8 +38,11 @@ use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 
 use crate::batch::RowVector;
+use crate::bitmap::Bitmap;
 use crate::error::VectorError;
 use crate::runtime_filter::RuntimeFilter;
+use crate::vector::FlatVector;
+use crate::vector::Vector;
 
 /// Structured storage, scan, sink, and cache error carrying a typed [`ErrorCode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1315,6 +1319,85 @@ pub fn wire_chunk_compression() -> Option<Arc<dyn WireChunkCompression>> {
     current
         .extension::<WireCodec>()
         .or_else(|| goose_ir::GlobalContext::global().extension::<WireCodec>())
+        .map(|codec| codec.0.clone())
+}
+
+/// Per-column integer encoding tags carried in `GooseFrame` column metadata.
+///
+/// Tags 0–3 stay reserved for the frame's built-in `NULL`/`FLAT`/`CONSTANT`/`DICTIONARY`
+/// encodings; these tags are additive to `GSF1` and are rejected by readers that do not know them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireColumnEncoding {
+    ForBitPack,
+    DeltaBitPack,
+    PforFastLanes1024,
+}
+
+impl WireColumnEncoding {
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::ForBitPack => 4,
+            Self::DeltaBitPack => 5,
+            Self::PforFastLanes1024 => 6,
+        }
+    }
+
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            4 => Some(Self::ForBitPack),
+            5 => Some(Self::DeltaBitPack),
+            6 => Some(Self::PforFastLanes1024),
+            _ => None,
+        }
+    }
+}
+
+/// Pluggable per-column integer codec for exchange [`crate::GooseFrame`] payloads.
+///
+/// The trait lives in `goose-vector` so the frame layer can encode and decode integer columns
+/// without depending on storage crate implementations. The implementation is injected from
+/// `goose-io` and shared with the `.goose` storage page codecs.
+pub trait WireColumnCodec: Send + Sync {
+    /// Selects an encoding for `column`, or `None` to keep the flat representation.
+    fn choose(&self, data_type: &DataType, column: &FlatVector) -> Option<WireColumnEncoding>;
+
+    /// Writes the encoding body for `column` into `out`. The body excludes any null header;
+    /// nulls are carried by the frame metadata. Returns an error when `encoding` does not apply
+    /// to `data_type` or the column cannot be represented losslessly.
+    fn encode(
+        &self,
+        encoding: WireColumnEncoding,
+        data_type: &DataType,
+        column: &FlatVector,
+        out: &mut Vec<u8>,
+    ) -> exn::Result<(), VectorError>;
+
+    /// Decodes `body` into a vector with `num_rows` rows and the supplied validity bitmap.
+    fn decode(
+        &self,
+        encoding: WireColumnEncoding,
+        data_type: &DataType,
+        body: &[u8],
+        num_rows: usize,
+        nulls: Option<Bitmap>,
+    ) -> exn::Result<Vector, VectorError>;
+}
+
+struct ColumnCodec(Arc<dyn WireColumnCodec>);
+
+/// Installs the column codec in the current context and supplies a process default.
+pub fn install_wire_column_codec(codec: Arc<dyn WireColumnCodec>) {
+    let current = goose_ir::GlobalContext::current();
+    current.extension_or_init(|_| ColumnCodec(codec.clone()));
+    goose_ir::GlobalContext::global().extension_or_init(|_| ColumnCodec(codec));
+}
+
+/// Returns the active context's column codec or the process default.
+pub fn wire_column_codec() -> Option<Arc<dyn WireColumnCodec>> {
+    let current = goose_ir::GlobalContext::current();
+    current
+        .extension::<ColumnCodec>()
+        .or_else(|| goose_ir::GlobalContext::global().extension::<ColumnCodec>())
         .map(|codec| codec.0.clone())
 }
 

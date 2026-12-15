@@ -17,14 +17,14 @@
 //! dictionary-level predicate pruning, and direct vectorized decode into `goose_vector::Vector`.
 
 pub mod alp;
-mod bitpack;
-mod decode;
+pub(crate) mod bitpack;
+pub(crate) mod decode;
 mod decode_bytes;
-mod encode;
+pub(crate) mod encode;
 mod encode_bytes;
-mod fastlanes;
+pub(crate) mod fastlanes;
 mod index;
-mod pfor;
+pub(crate) mod pfor;
 mod pruning;
 mod snappy;
 #[cfg(test)]

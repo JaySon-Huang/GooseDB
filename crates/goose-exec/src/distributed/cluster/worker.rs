@@ -1102,7 +1102,11 @@ fn dispatch_worker_request(
         WireMessage::TakeExchangeChunks {
             job_id,
             exchange_id,
-        } => match state.inbox.drain_exchange_wire_chunks(job_id, exchange_id) {
+        } => match state.inbox.drain_exchange_wire_chunks_with_policy(
+            job_id,
+            exchange_id,
+            state.config.shuffle_column_encoding,
+        ) {
             Ok(chunks) => WireMessage::ExchangeChunks { chunks },
             Err(e) => wire_err(e),
         },
@@ -1724,6 +1728,7 @@ fn execute_worker_stage(
                 socket,
                 env.cancelled.clone(),
                 env.operator_pool.clone(),
+                state.config.shuffle_column_encoding,
             );
             crate::engine::execute_to_output(&plan, &ctx, &output)
         } else {

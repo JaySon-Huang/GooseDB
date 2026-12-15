@@ -506,6 +506,38 @@ impl From<ShuffleCompressionArg> for goose_exec::ShuffleWireCompression {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum ShuffleColumnEncodingArg {
+    Auto,
+    #[value(alias = "never")]
+    #[serde(alias = "never")]
+    Off,
+    #[value(alias = "for-bitpack")]
+    #[serde(alias = "for-bitpack")]
+    For,
+    #[value(alias = "delta-bitpack")]
+    #[serde(alias = "delta-bitpack")]
+    Delta,
+    #[value(alias = "pfor-fastlanes-1024")]
+    #[serde(alias = "pfor-fastlanes-1024")]
+    Pfor,
+}
+
+impl From<ShuffleColumnEncodingArg> for goose_exec::ShuffleColumnEncoding {
+    fn from(value: ShuffleColumnEncodingArg) -> Self {
+        match value {
+            ShuffleColumnEncodingArg::Auto => goose_exec::ShuffleColumnEncoding::Auto,
+            ShuffleColumnEncodingArg::Off => goose_exec::ShuffleColumnEncoding::Off,
+            ShuffleColumnEncodingArg::For => goose_exec::ShuffleColumnEncoding::ForceForBitPack,
+            ShuffleColumnEncodingArg::Delta => goose_exec::ShuffleColumnEncoding::ForceDeltaBitPack,
+            ShuffleColumnEncodingArg::Pfor => {
+                goose_exec::ShuffleColumnEncoding::ForcePforFastLanes1024
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ProvisionerKind {
     Manual,
     Webhook,
@@ -848,6 +880,10 @@ pub struct ServeArgs {
     /// (default: auto; env: GOOSE_SHUFFLE_COMPRESSION)
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub shuffle_compression: Option<ShuffleCompressionArg>,
+    /// Exchange integer column encoding policy: auto, off, or forced encodings for tests
+    /// (default: auto; env: GOOSE_SHUFFLE_COLUMN_ENCODING)
+    #[arg(help_heading = "Execution & Output", long, value_enum)]
+    pub shuffle_column_encoding: Option<ShuffleColumnEncodingArg>,
     /// Remote object-store shuffle root URI (e.g. `s3://bucket/_goose_shuffle`; env:
     /// GOOSE_SHUFFLE_URI; defaults to `<warehouse>/_goose_shuffle` for remote warehouses; use
     /// --scratch-dir for local node spill and cache)

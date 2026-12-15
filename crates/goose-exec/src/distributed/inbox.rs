@@ -37,7 +37,7 @@ use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
-use goose_vector::decode_row_vector_chunk;
+use goose_vector::decode_row_vector_chunk_with_stats;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
@@ -816,10 +816,26 @@ impl WorkerInbox {
     /// Drains all queued `(bucket_id, wire_chunk_bytes)` for `exchange_id` on `job_id`, releasing
     /// their memory charges from the inbox. Used by Coordinator AQE to broadcast tiny build outputs
     /// or rebalance virtual buckets onto fewer workers.
+    #[cfg(test)]
     pub fn drain_exchange_wire_chunks(
         &self,
         job_id: u64,
         exchange_id: u64,
+    ) -> Result<Vec<(u16, Vec<u8>)>, DistributedError> {
+        self.drain_exchange_wire_chunks_with_policy(
+            job_id,
+            exchange_id,
+            crate::ShuffleColumnEncoding::Auto,
+        )
+    }
+
+    /// Drains queued wire chunks using the configured column-encoding policy for repacked local
+    /// batches.
+    pub fn drain_exchange_wire_chunks_with_policy(
+        &self,
+        job_id: u64,
+        exchange_id: u64,
+        column_encoding_policy: crate::ShuffleColumnEncoding,
     ) -> Result<Vec<(u16, Vec<u8>)>, DistributedError> {
         let mut guard = self.ready_exchange(job_id, exchange_id, None)?;
         let cancelled = guard.flag(job_id)?;
@@ -840,8 +856,15 @@ impl WorkerInbox {
         // of materializing outside the limit.
         let mut charge = MemoryReservation::new(pool, "ShuffleDrain");
         let mut out = Vec::new();
+        let (column_encoding, forced_encoding) = column_encoding_policy.chunk_options(true);
         for (bid, queue) in ex.buckets {
-            let mut encoder = goose_vector::RowVectorChunkEncoder::default();
+            let mut encoder = goose_vector::RowVectorChunkEncoder::with_options(
+                goose_vector::ChunkEncodeOptions {
+                    column_encoding,
+                    forced_encoding,
+                    block_compress: true,
+                },
+            );
             let flush = |encoder: &mut goose_vector::RowVectorChunkEncoder, out: &mut Vec<_>| {
                 if encoder.batch_count() != 0 {
                     let bytes = std::mem::take(encoder).finish_maybe_compressed(true);

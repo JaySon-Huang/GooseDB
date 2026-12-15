@@ -18,19 +18,26 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use goose_ir::DataType;
 use goose_ir::Schema;
 use goose_ir::SinkSpec;
+use goose_vector::Bitmap;
+use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SinkCommitInfo;
 use goose_vector::SinkDriverWriter;
 use goose_vector::SinkRuntime;
 use goose_vector::SpillRuntime;
 use goose_vector::TableSource;
+use goose_vector::Vector;
 use goose_vector::VectorError;
 use goose_vector::WireChunkCompression;
+use goose_vector::WireColumnCodec;
+use goose_vector::WireColumnEncoding;
 use goose_vector::WireGrantEntry;
 use goose_vector::WorkerStorageProvider;
 use goose_vector::install_wire_chunk_compression;
+use goose_vector::install_wire_column_codec;
 
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
@@ -129,11 +136,50 @@ impl WireChunkCompression for Lz4WireChunkCompression {
     }
 }
 
-/// Installs the shared `lz4_flex` codec when no wire codec is configured.
-pub fn ensure_wire_chunk_compression() {
-    if goose_vector::source::wire_chunk_compression().is_none() {
+/// `goose-format`-backed [`WireColumnCodec`] for exchange integer column encodings.
+#[derive(Debug, Default)]
+pub struct FormatWireColumnCodec;
+
+impl WireColumnCodec for FormatWireColumnCodec {
+    fn choose(&self, data_type: &DataType, column: &FlatVector) -> Option<WireColumnEncoding> {
+        goose_format::exchange::choose_encoding(data_type, column)
+    }
+
+    fn encode(
+        &self,
+        encoding: WireColumnEncoding,
+        data_type: &DataType,
+        column: &FlatVector,
+        out: &mut Vec<u8>,
+    ) -> exn::Result<(), VectorError> {
+        goose_format::exchange::encode_column(encoding, data_type, column, out)
+    }
+
+    fn decode(
+        &self,
+        encoding: WireColumnEncoding,
+        data_type: &DataType,
+        body: &[u8],
+        num_rows: usize,
+        nulls: Option<Bitmap>,
+    ) -> exn::Result<Vector, VectorError> {
+        goose_format::exchange::decode_column(encoding, data_type, body, num_rows, nulls)
+    }
+}
+
+/// Installs the shared block and column codecs when no wire codec is configured.
+pub fn ensure_wire_codecs() {
+    if goose_vector::wire_chunk_compression().is_none() {
         install_wire_chunk_compression(Arc::new(Lz4WireChunkCompression));
     }
+    if goose_vector::wire_column_codec().is_none() {
+        install_wire_column_codec(Arc::new(FormatWireColumnCodec));
+    }
+}
+
+/// Installs the shared wire codecs. Kept as a compatibility alias for `ensure_wire_codecs`.
+pub fn ensure_wire_chunk_compression() {
+    ensure_wire_codecs();
 }
 
 /// Publishes validated staged output on behalf of the coordinator.
@@ -159,7 +205,7 @@ pub struct IoStorageProvider {
 
 impl IoStorageProvider {
     pub fn with_credentials(credentials: StorageCredentials) -> Self {
-        ensure_wire_chunk_compression();
+        ensure_wire_codecs();
         Self {
             credentials,
             ..Self::default()
@@ -217,7 +263,7 @@ impl IoStorageProvider {
     }
 
     pub fn with_spill_dir(mut self, spill_dir: Option<PathBuf>) -> Self {
-        ensure_wire_chunk_compression();
+        ensure_wire_codecs();
         self.spill_dir = spill_dir;
         self
     }
@@ -442,7 +488,7 @@ impl WorkerStorageProvider for IoStorageProvider {
 }
 
 fn shared_provider() -> Arc<IoStorageProvider> {
-    ensure_wire_chunk_compression();
+    ensure_wire_codecs();
     crate::IoGlobalContext::current().shared_provider.clone()
 }
 
@@ -562,7 +608,7 @@ mod tests {
 
     #[test]
     fn lz4_wire_chunk_compression_roundtrip_and_corruption_bounds() {
-        ensure_wire_chunk_compression();
+        ensure_wire_codecs();
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("tag", DataType::Utf8, false),
@@ -606,6 +652,223 @@ mod tests {
         zip_bomb[4..8].copy_from_slice(&over_cap.to_le_bytes());
         assert_eq!(
             decode_row_vector_chunk(&zip_bomb).unwrap_err().code,
+            ErrorCode::DataCorruption
+        );
+    }
+
+    #[test]
+    fn column_encoded_wire_chunk_roundtrip_and_reservation() {
+        use goose_vector::COLUMN_ENCODED_CHUNK_FLAG;
+        use goose_vector::ChunkEncodeOptions;
+        use goose_vector::WireColumnEncoding;
+        use goose_vector::encode_row_vector_chunk_with_options;
+        use goose_vector::row_vector_chunk_decode_reservation;
+
+        ensure_wire_codecs();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let n = 4096usize;
+        let ids: Vec<ScalarValue> = (0..n)
+            .map(|i| {
+                if i % 23 == 7 {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    ScalarValue::Int64((i % 11) as i64)
+                }
+            })
+            .collect();
+        let tags: Vec<ScalarValue> = (0..n)
+            .map(|i| ScalarValue::Utf8(format!("tag-{}", i % 5)))
+            .collect();
+        let batch = RowVector::new(
+            schema,
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Utf8, &tags).unwrap()),
+            ],
+        )
+        .unwrap();
+
+        for forced in [
+            None,
+            Some(WireColumnEncoding::ForBitPack),
+            Some(WireColumnEncoding::DeltaBitPack),
+            Some(WireColumnEncoding::PforFastLanes1024),
+        ] {
+            let wire = encode_row_vector_chunk_with_options(
+                std::slice::from_ref(&batch),
+                ChunkEncodeOptions {
+                    column_encoding: true,
+                    forced_encoding: forced,
+                    block_compress: false,
+                },
+            );
+            let header = u32::from_le_bytes(wire[0..4].try_into().unwrap());
+            assert_ne!(header & COLUMN_ENCODED_CHUNK_FLAG, 0, "{forced:?}");
+            let hint = u64::from_le_bytes(wire[4..12].try_into().unwrap());
+            assert!(hint > 0, "{forced:?}");
+            assert_eq!(
+                decode_row_vector_chunk(&wire).unwrap()[0],
+                batch,
+                "{forced:?}"
+            );
+            let reservation = row_vector_chunk_decode_reservation(&wire).unwrap();
+            assert!(reservation >= wire.len() + hint as usize);
+        }
+
+        let compressed = encode_row_vector_chunk_with_options(
+            std::slice::from_ref(&batch),
+            ChunkEncodeOptions {
+                column_encoding: true,
+                forced_encoding: None,
+                block_compress: true,
+            },
+        );
+        let header = u32::from_le_bytes(compressed[0..4].try_into().unwrap());
+        assert_ne!(header & COLUMN_ENCODED_CHUNK_FLAG, 0);
+        let hint = u64::from_le_bytes(compressed[4..12].try_into().unwrap());
+        assert!(hint > 0);
+        assert_eq!(decode_row_vector_chunk(&compressed).unwrap()[0], batch);
+        let reservation = row_vector_chunk_decode_reservation(&compressed).unwrap();
+        assert!(reservation >= compressed.len() + hint as usize);
+    }
+    #[test]
+    fn column_encoded_chunk_covers_all_types_determinism_and_hint_validation() {
+        use goose_vector::COLUMN_ENCODED_CHUNK_FLAG;
+        use goose_vector::ChunkDecodeStats;
+        use goose_vector::ChunkEncodeOptions;
+        use goose_vector::FrameEncodeOptions;
+        use goose_vector::GooseFrame;
+        use goose_vector::WireColumnEncoding;
+        use goose_vector::decode_row_vector_chunk_with_stats;
+        use goose_vector::encode_row_vector_chunk_with_options;
+        use goose_vector::row_vector_chunk_decode_reservation;
+
+        ensure_wire_codecs();
+        let types = vec![
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Date32,
+            DataType::TimestampMicros,
+            DataType::Decimal(15, 2),
+            DataType::Utf8,
+        ];
+        let schema = Arc::new(Schema::new(
+            types
+                .iter()
+                .enumerate()
+                .map(|(i, dt)| Field::new(format!("c{i}"), dt.clone(), true))
+                .collect(),
+        ));
+        let n = 512usize;
+        let mut columns = Vec::new();
+        for (i, dt) in types.iter().enumerate() {
+            let values: Vec<ScalarValue> = (0..n)
+                .map(|row| {
+                    if row % 29 == 3 {
+                        return ScalarValue::Null(dt.clone());
+                    }
+                    let v = ((row + i) % 13) as i64;
+                    match dt {
+                        DataType::Int8 => ScalarValue::Int8(v as i8),
+                        DataType::Int16 => ScalarValue::Int16(v as i16),
+                        DataType::Int32 => ScalarValue::Int32(v as i32),
+                        DataType::Int64 => ScalarValue::Int64(v),
+                        DataType::UInt8 => ScalarValue::UInt8(v as u8),
+                        DataType::UInt16 => ScalarValue::UInt16(v as u16),
+                        DataType::UInt32 => ScalarValue::UInt32(v as u32),
+                        DataType::UInt64 => ScalarValue::UInt64(v as u64),
+                        DataType::Date32 => ScalarValue::Date32(v as i32),
+                        DataType::TimestampMicros => ScalarValue::TimestampMicros(v * 1_000),
+                        DataType::Decimal(15, 2) => ScalarValue::Decimal128(i128::from(v), 15, 2),
+                        DataType::Utf8 => ScalarValue::Utf8(format!("value-{}", v % 4)),
+                        _ => unreachable!(),
+                    }
+                })
+                .collect();
+            columns.push(Arc::new(Vector::from_scalars(dt, &values).unwrap()));
+        }
+        let batch = RowVector::new(schema, columns).unwrap();
+
+        for forced in [
+            None,
+            Some(WireColumnEncoding::ForBitPack),
+            Some(WireColumnEncoding::DeltaBitPack),
+            Some(WireColumnEncoding::PforFastLanes1024),
+        ] {
+            let options = ChunkEncodeOptions {
+                column_encoding: true,
+                forced_encoding: forced,
+                block_compress: false,
+            };
+            let first = encode_row_vector_chunk_with_options(std::slice::from_ref(&batch), options);
+            let second =
+                encode_row_vector_chunk_with_options(std::slice::from_ref(&batch), options);
+            assert_eq!(first, second, "{forced:?} must be deterministic");
+            let header = u32::from_le_bytes(first[..4].try_into().unwrap());
+            assert_ne!(header & COLUMN_ENCODED_CHUNK_FLAG, 0, "{forced:?}");
+            let hint = u64::from_le_bytes(first[4..12].try_into().unwrap());
+            assert!(hint > 0, "{forced:?}");
+            let (decoded, stats): (Vec<RowVector>, ChunkDecodeStats) =
+                decode_row_vector_chunk_with_stats(&first).unwrap();
+            assert_eq!(decoded, vec![batch.clone()], "{forced:?}");
+            assert!(stats.column_decode_cpu_ns.is_some());
+            assert!(
+                row_vector_chunk_decode_reservation(&first).unwrap() >= first.len() + hint as usize
+            );
+
+            // An understated hint is rejected before any encoded column is materialized.
+            let mut understated = first.clone();
+            understated[4..12].copy_from_slice(&0u64.to_le_bytes());
+            assert_eq!(
+                decode_row_vector_chunk(&understated).unwrap_err().code,
+                ErrorCode::DataCorruption,
+                "{forced:?}"
+            );
+            let mut over_limit = first.clone();
+            over_limit[4..12].copy_from_slice(&(1u64 << 40).to_le_bytes());
+            assert_eq!(
+                decode_row_vector_chunk(&over_limit).unwrap_err().code,
+                ErrorCode::DataCorruption,
+                "{forced:?}"
+            );
+        }
+
+        // A chunk that does not declare column encoding cannot smuggle an encoded column past
+        // the reservation budget.
+        let int_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let ints: Vec<ScalarValue> = (0..256).map(|i| ScalarValue::Int64(i % 7)).collect();
+        let int_batch = RowVector::new(
+            int_schema,
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &ints).unwrap(),
+            )],
+        )
+        .unwrap();
+        let mut frame = Vec::new();
+        GooseFrame::try_encode_batch_into_with_options(
+            &int_batch,
+            &mut frame,
+            FrameEncodeOptions {
+                column_encoding: true,
+                forced_encoding: Some(WireColumnEncoding::ForBitPack),
+            },
+        )
+        .unwrap();
+        let mut unflagged = Vec::with_capacity(8 + frame.len());
+        unflagged.extend_from_slice(&1u32.to_le_bytes());
+        unflagged.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        unflagged.extend_from_slice(&frame);
+        assert_eq!(
+            decode_row_vector_chunk(&unflagged).unwrap_err().code,
             ErrorCode::DataCorruption
         );
     }

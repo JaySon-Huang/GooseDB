@@ -916,6 +916,176 @@ fn broadcast_preserves_local_arcs_and_sends_one_shared_chunk_per_remote() {
 }
 
 #[test]
+fn column_encoding_follows_wire_gate_and_records_metrics() {
+    use goose_vector::COLUMN_ENCODED_CHUNK_FLAG;
+
+    goose_io::ensure_wire_codecs();
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let n = 4_096usize;
+    let ks: Vec<_> = (0..n as i64).map(ScalarValue::Int64).collect();
+    let batch = RowVector::new(
+        schema,
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+        )],
+    )
+    .unwrap();
+
+    let run = |wire_compression: crate::ShuffleWireCompression,
+               column_policy: crate::ShuffleColumnEncoding,
+               peer_slow: bool|
+     -> (Vec<Vec<u8>>, crate::metrics::shuffle::ShuffleProfile) {
+        let mut ex = OutgoingExchange::for_targets(
+            77,
+            Partitioning::Single,
+            vec!["10.0.0.2:9001".into()],
+            1,
+            None,
+            wire_compression,
+        )
+        .with_shuffle_column_encoding(column_policy);
+        ex.attempt = Some(1);
+        let recorder = crate::metrics::shuffle::ShuffleRecorder::default();
+        let frames = Mutex::new(Vec::new());
+        let slow = |addr: &str| peer_slow && addr == "10.0.0.2:9001";
+        with_streaming_shuffle_with_transport(
+            &ex,
+            1,
+            &AtomicBool::new(false),
+            ShuffleTransport {
+                profile: Some(&recorder),
+                memory_only: true,
+                mux_producers: None,
+                stage_limit: usize::MAX,
+                pool: &MemoryPool::unbounded(),
+                retain_local: None,
+                retain: Some(&|_, _, bytes| {
+                    frames.lock().push((*bytes).clone());
+                    Ok(())
+                }),
+                peer_compress: Some(&slow),
+                producer_worker_id: 0,
+                shuffle_store: None,
+            },
+            |_, _| unreachable!(),
+            |s| {
+                let mut w = s.writer();
+                w.push(batch.clone())?;
+                w.finish()
+            },
+        )
+        .unwrap();
+        (frames.into_inner(), recorder.snapshot())
+    };
+
+    let flags = |frames: &[Vec<u8>]| -> Vec<u32> {
+        frames
+            .iter()
+            .map(|f| u32::from_le_bytes(f[..4].try_into().unwrap()))
+            .collect()
+    };
+    let decoded_rows = |frames: &[Vec<u8>]| -> usize {
+        frames
+            .iter()
+            .flat_map(|f| decode_row_vector_chunk(f).unwrap())
+            .map(|b| b.num_rows)
+            .sum()
+    };
+    let column_columns = |profile: &crate::metrics::shuffle::ShuffleProfile| -> u64 {
+        profile
+            .edges
+            .values()
+            .map(|c| {
+                c.get(&crate::metrics::shuffle::ShuffleMetric::ColumnEncodedColumns)
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .sum()
+    };
+
+    for (wire, column, slow, expect_column, expect_compress) in [
+        (
+            crate::ShuffleWireCompression::Always,
+            crate::ShuffleColumnEncoding::Auto,
+            false,
+            true,
+            false,
+        ),
+        (
+            crate::ShuffleWireCompression::Always,
+            crate::ShuffleColumnEncoding::Off,
+            false,
+            false,
+            false,
+        ),
+        (
+            crate::ShuffleWireCompression::Never,
+            crate::ShuffleColumnEncoding::ForceForBitPack,
+            false,
+            false,
+            false,
+        ),
+        (
+            crate::ShuffleWireCompression::Auto,
+            crate::ShuffleColumnEncoding::Auto,
+            false,
+            false,
+            false,
+        ),
+        (
+            crate::ShuffleWireCompression::Auto,
+            crate::ShuffleColumnEncoding::Auto,
+            true,
+            true,
+            false,
+        ),
+        (
+            crate::ShuffleWireCompression::Always,
+            crate::ShuffleColumnEncoding::ForceForBitPack,
+            false,
+            true,
+            false,
+        ),
+        (
+            crate::ShuffleWireCompression::Always,
+            crate::ShuffleColumnEncoding::ForceDeltaBitPack,
+            false,
+            true,
+            false,
+        ),
+        (
+            crate::ShuffleWireCompression::Always,
+            crate::ShuffleColumnEncoding::ForcePforFastLanes1024,
+            false,
+            true,
+            false,
+        ),
+    ] {
+        let _ = expect_compress;
+        let (frames, profile) = run(wire, column, slow);
+        assert!(!frames.is_empty());
+        assert_eq!(decoded_rows(&frames), n, "{wire:?} {column:?}");
+        for header in flags(&frames) {
+            assert_eq!(
+                header & COLUMN_ENCODED_CHUNK_FLAG != 0,
+                expect_column,
+                "{wire:?} {column:?} slow={slow}"
+            );
+        }
+        let encoded_columns = column_columns(&profile);
+        if expect_column {
+            assert!(encoded_columns > 0, "{wire:?} {column:?}");
+            let has_cpu = profile.edges.values().any(|c| {
+                c.contains_key(&crate::metrics::shuffle::ShuffleMetric::ColumnEncodeCpuNs)
+            });
+            assert!(has_cpu, "{wire:?} {column:?}");
+        } else {
+            assert_eq!(encoded_columns, 0, "{wire:?} {column:?}");
+        }
+    }
+}
+
+#[test]
 fn auto_wire_compression_decides_per_peer_bucket_and_skips_local() {
     goose_io::ensure_wire_chunk_compression();
     let schema = Arc::new(Schema::new(vec![

@@ -30,6 +30,7 @@ use goose_io::workspace::WorkspaceSpec;
 
 use crate::cli::ProvisionerKind;
 use crate::cli::ServeArgs;
+use crate::cli::ShuffleColumnEncodingArg;
 use crate::cli::ShuffleCompressionArg;
 use crate::cli::ShuffleModeArg;
 use crate::config;
@@ -65,6 +66,7 @@ pub(crate) struct ResolvedServeConfig {
     auto_compact: bool,
     shuffle_mode: ShuffleModeArg,
     shuffle_compression: ShuffleCompressionArg,
+    shuffle_column_encoding: ShuffleColumnEncodingArg,
     shuffle_uri: Option<String>,
     pub(crate) state_uri: Option<String>,
     pub(crate) job_store_tier: goose_control::JobStoreTier,
@@ -228,6 +230,15 @@ pub(crate) fn resolve_serve_config(
             .shuffle_compression
             .unwrap_or(ShuffleCompressionArg::Auto)
     };
+    let shuffle_column_encoding = if let Some(value) = args.shuffle_column_encoding {
+        value
+    } else if let Some(raw) = config::non_empty_env("GOOSE_SHUFFLE_COLUMN_ENCODING") {
+        parse_shuffle_column_encoding_env(&raw)?
+    } else {
+        file.server
+            .shuffle_column_encoding
+            .unwrap_or(ShuffleColumnEncodingArg::Auto)
+    };
     let shuffle_uri = args
         .shuffle_uri
         .clone()
@@ -331,6 +342,7 @@ pub(crate) fn resolve_serve_config(
         auto_compact,
         shuffle_mode,
         shuffle_compression,
+        shuffle_column_encoding,
         shuffle_uri,
         state_uri,
         job_store_tier,
@@ -773,6 +785,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         warehouse_location: warehouse_location.clone(),
         shuffle_mode: resolved.shuffle_mode.into(),
         shuffle_wire_compression: resolved.shuffle_compression.into(),
+        shuffle_column_encoding: resolved.shuffle_column_encoding.into(),
         shuffle_uri: resolved.shuffle_uri.clone(),
         spill_dir: resolved.scratch_dir.as_ref().map(|d| d.join("spill")),
         ..Default::default()
@@ -949,6 +962,19 @@ fn parse_shuffle_compression_env(raw: &str) -> exn::Result<ShuffleCompressionArg
     }
 }
 
+fn parse_shuffle_column_encoding_env(raw: &str) -> exn::Result<ShuffleColumnEncodingArg, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(ShuffleColumnEncodingArg::Auto),
+        "off" | "never" | "false" | "0" => Ok(ShuffleColumnEncodingArg::Off),
+        "for" | "for-bitpack" => Ok(ShuffleColumnEncodingArg::For),
+        "delta" | "delta-bitpack" => Ok(ShuffleColumnEncodingArg::Delta),
+        "pfor" | "pfor-fastlanes-1024" => Ok(ShuffleColumnEncodingArg::Pfor),
+        other => exn::bail!(CliError::invalid_arg(format!(
+            "Invalid GOOSE_SHUFFLE_COLUMN_ENCODING={other:?}; expected auto, off, for, delta, or pfor"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod shuffle_compression_tests {
     use super::*;
@@ -984,5 +1010,30 @@ mod shuffle_compression_tests {
             ShuffleCompressionArg::Never
         );
         assert!(parse_shuffle_compression_env("lz4").is_err());
+    }
+
+    #[test]
+    fn parse_shuffle_column_encoding_env_accepts_aliases_and_rejects_invalid() {
+        assert_eq!(
+            parse_shuffle_column_encoding_env("auto").unwrap(),
+            ShuffleColumnEncodingArg::Auto
+        );
+        assert_eq!(
+            parse_shuffle_column_encoding_env(" OFF ").unwrap(),
+            ShuffleColumnEncodingArg::Off
+        );
+        assert_eq!(
+            parse_shuffle_column_encoding_env("for").unwrap(),
+            ShuffleColumnEncodingArg::For
+        );
+        assert_eq!(
+            parse_shuffle_column_encoding_env("delta-bitpack").unwrap(),
+            ShuffleColumnEncodingArg::Delta
+        );
+        assert_eq!(
+            parse_shuffle_column_encoding_env("pfor").unwrap(),
+            ShuffleColumnEncodingArg::Pfor
+        );
+        assert!(parse_shuffle_column_encoding_env("lz4").is_err());
     }
 }

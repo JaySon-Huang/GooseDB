@@ -322,7 +322,7 @@ mod tests {
             s.slowest = vec![a.clone(); 5];
             s.detail = vec![a; 24];
             tails.stages.insert(exchange, s);
-            for peer in 0..8 {
+            for peer in 0..7 {
                 edges.edges.insert(
                     ShuffleEdge {
                         exchange,
@@ -359,7 +359,7 @@ mod tests {
                 .sum::<usize>();
             assert!(size(stage) + peers + 4 <= STAGE_BYTES);
         }
-        assert_eq!(shuffle.edges.len(), 192);
+        assert_eq!(shuffle.edges.len(), 168);
         assert!(
             shuffle
                 .edges

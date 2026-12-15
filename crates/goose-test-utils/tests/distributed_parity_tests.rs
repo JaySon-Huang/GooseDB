@@ -2760,6 +2760,72 @@ fn shuffle_wire_compression_policy_toggles_lz4_and_preserves_parity() {
 }
 
 #[test]
+fn shuffle_column_encoding_forced_modes_preserve_parity_and_emit_metrics() {
+    goose_io::ensure_wire_codecs();
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let n = 20_000usize;
+    let ks: Vec<_> = (0..n)
+        .map(|i| ScalarValue::Int64((i % 1_000) as i64))
+        .collect();
+    let vs: Vec<_> = (0..n)
+        .map(|i| ScalarValue::Int64((i % 97) as i64 * 1_000))
+        .collect();
+    let mut base_cfg = ExecutionConfig::default().with_num_drivers(2);
+    base_cfg.pipeline_overlap_enabled = false;
+    let mut local = SessionContext::with_config(base_cfg.clone());
+    local.register_memory("t", schema.clone(), vec![row_batch(&schema, &[ks, vs])]);
+    let sql = "SELECT k, SUM(v), COUNT(*) FROM t GROUP BY k ORDER BY k";
+    let expected = collect_formatted(&local, sql);
+
+    let workers = TestWorkerCluster::start(2, &base_cfg);
+    for (column_policy, expect_columns) in [
+        (goose_exec::ShuffleColumnEncoding::Off, false),
+        (goose_exec::ShuffleColumnEncoding::Auto, true),
+        (goose_exec::ShuffleColumnEncoding::ForceForBitPack, true),
+        (goose_exec::ShuffleColumnEncoding::ForceDeltaBitPack, true),
+        (
+            goose_exec::ShuffleColumnEncoding::ForcePforFastLanes1024,
+            true,
+        ),
+    ] {
+        let mut cfg = base_cfg.clone();
+        cfg.shuffle_wire_compression = goose_exec::ShuffleWireCompression::Always;
+        cfg.shuffle_column_encoding = column_policy;
+        cfg.virtual_shuffle_buckets = 2;
+        cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: workers.addresses()[..2].to_vec(),
+        });
+        let mut ctx = SessionContext::with_config(cfg);
+        for (name, source) in local.catalog() {
+            ctx.register_table(name, source.clone());
+        }
+        let (batches, profile) = ctx
+            .fixture_query(sql)
+            .unwrap()
+            .collect_with_profile()
+            .unwrap();
+        let out_schema = batches[0].schema.clone();
+        let actual = format_rows(concat_batches_to_rows(out_schema, &batches).unwrap());
+        assert_eq!(actual, expected, "{column_policy:?}");
+        let tree = profile.format_tree();
+        assert_eq!(
+            tree.contains("column_encoded_columns="),
+            expect_columns,
+            "{column_policy:?}\n{tree}"
+        );
+        if expect_columns {
+            assert!(
+                tree.contains("column_encode_cpu_ns="),
+                "{column_policy:?}\n{tree}"
+            );
+        }
+    }
+}
+
+#[test]
 fn distributed_colocated_anti_join_agg_and_shared_cte_self_join_match_local_on_tcp() {
     let dir = TestDir::new("dist_colocate_anti_cte");
     let sales_schema = Arc::new(Schema::new(vec![

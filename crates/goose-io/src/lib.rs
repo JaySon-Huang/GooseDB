@@ -238,6 +238,7 @@ pub use stage_scan::encode_custom_stage_source;
 pub use stage_scan::encode_custom_stage_source_with_options;
 pub use storage_provider::IoStorageProvider;
 pub use storage_provider::ensure_wire_chunk_compression;
+pub use storage_provider::ensure_wire_codecs;
 pub use storage_provider::io_sink_runtime;
 pub use storage_provider::io_storage_provider;
 pub use storage_provider::io_storage_provider_with_spill_dir;
@@ -391,7 +392,7 @@ pub fn open_any_location_with_registry(
 ) -> exn::Result<std::sync::Arc<dyn TableSource>, IoError> {
     let trimmed = location.trim();
     credentials.location_policy().check_read_path(trimmed)?;
-    ensure_wire_chunk_compression();
+    ensure_wire_codecs();
     let table_name = name.into();
     let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
 
@@ -563,7 +564,7 @@ pub fn open_with_format(
             "Explicit format opens do not accept stdin"
         ));
     }
-    ensure_wire_chunk_compression();
+    ensure_wire_codecs();
     let name = name.into();
     let format = format.trim().to_ascii_lowercase();
     if let Some(driver) = registry.resolve(&format) {

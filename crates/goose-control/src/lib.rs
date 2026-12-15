@@ -167,6 +167,8 @@ pub struct ControlPlaneConfig {
     pub shuffle_mode: goose_exec::ShuffleMode,
     /// Inter-worker TCP shuffle wire compression policy (`Auto` / `Always` / `Never`).
     pub shuffle_wire_compression: goose_exec::ShuffleWireCompression,
+    /// Exchange integer column encoding policy (`Auto` / `Off` / forced test overrides).
+    pub shuffle_column_encoding: goose_exec::ShuffleColumnEncoding,
     /// Optional object-store shuffle root URI (e.g. `s3://bucket/_goose_shuffle`). When `None`
     /// and `warehouse_location` is a remote URI, defaults to
     /// `<warehouse_location>/_goose_shuffle`.
@@ -193,6 +195,7 @@ impl std::fmt::Debug for ControlPlaneConfig {
             .field("memory_limit_bytes", &self.memory_limit_bytes)
             .field("shuffle_mode", &self.shuffle_mode)
             .field("shuffle_wire_compression", &self.shuffle_wire_compression)
+            .field("shuffle_column_encoding", &self.shuffle_column_encoding)
             .field(
                 "shuffle_uri",
                 &self.shuffle_uri.as_deref().map(goose_io::redact_uri),
@@ -219,6 +222,7 @@ impl Default for ControlPlaneConfig {
             memory_limit_bytes: None,
             shuffle_mode: goose_exec::ShuffleMode::Auto,
             shuffle_wire_compression: goose_exec::ShuffleWireCompression::Auto,
+            shuffle_column_encoding: goose_exec::ShuffleColumnEncoding::Auto,
             shuffle_uri: None,
             shuffle_credentials: None,
             state_credentials: None,
@@ -429,6 +433,7 @@ impl ControlPlane {
             .with_memory_limit_bytes(cfg.memory_limit_bytes);
         exec_cfg.shuffle_mode = cfg.shuffle_mode;
         exec_cfg.shuffle_wire_compression = cfg.shuffle_wire_compression;
+        exec_cfg.shuffle_column_encoding = cfg.shuffle_column_encoding;
         exec_cfg.shuffle_uri = effective_shuffle_uri.clone();
         let location_policy = if cfg.allow_local_paths {
             let mut policy = goose_io::LocationPolicy::default();

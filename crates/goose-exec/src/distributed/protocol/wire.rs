@@ -392,6 +392,7 @@ pub struct OutgoingExchange {
     pub num_buckets: u16,
     pub bucket_owners: Vec<u16>,
     pub wire_compression: crate::ShuffleWireCompression,
+    pub shuffle_column_encoding: crate::ShuffleColumnEncoding,
     pub stream_overlap: bool,
     pub object_store: Option<ObjectStoreShuffleSpec>,
 }
@@ -441,9 +442,15 @@ impl OutgoingExchange {
             num_buckets,
             bucket_owners,
             wire_compression,
+            shuffle_column_encoding: crate::ShuffleColumnEncoding::Off,
             stream_overlap: false,
             object_store,
         }
+    }
+
+    pub fn with_shuffle_column_encoding(mut self, policy: crate::ShuffleColumnEncoding) -> Self {
+        self.shuffle_column_encoding = policy;
+        self
     }
 }
 
@@ -1103,6 +1110,13 @@ fn write_outgoing_exchange(w: &mut BufWriter, outgoing: &Option<OutgoingExchange
             crate::ShuffleWireCompression::Always => 1,
             crate::ShuffleWireCompression::Auto => 2,
         });
+        w.u8(match out.shuffle_column_encoding {
+            crate::ShuffleColumnEncoding::Off => 0,
+            crate::ShuffleColumnEncoding::Auto => 1,
+            crate::ShuffleColumnEncoding::ForceForBitPack => 2,
+            crate::ShuffleColumnEncoding::ForceDeltaBitPack => 3,
+            crate::ShuffleColumnEncoding::ForcePforFastLanes1024 => 4,
+        });
         w.bool(out.stream_overlap);
         write_object_store_shuffle(w, &out.object_store);
     });
@@ -1178,6 +1192,18 @@ fn read_outgoing_exchange(
                 )));
             }
         };
+        let shuffle_column_encoding = match r.u8()? {
+            0 => crate::ShuffleColumnEncoding::Off,
+            1 => crate::ShuffleColumnEncoding::Auto,
+            2 => crate::ShuffleColumnEncoding::ForceForBitPack,
+            3 => crate::ShuffleColumnEncoding::ForceDeltaBitPack,
+            4 => crate::ShuffleColumnEncoding::ForcePforFastLanes1024,
+            _ => {
+                return Err(exn::Exn::new(DistributedError::data_corruption(
+                    "Invalid outgoing exchange column encoding tag",
+                )));
+            }
+        };
         let stream_overlap = r.bool()?;
         let object_store = read_object_store_shuffle(r)?;
         Ok(OutgoingExchange {
@@ -1190,6 +1216,7 @@ fn read_outgoing_exchange(
             num_buckets,
             bucket_owners,
             wire_compression,
+            shuffle_column_encoding,
             stream_overlap,
             object_store,
         })
@@ -1352,7 +1379,8 @@ fn read_shuffle_counters(
 /// X3MB adds scan credit leases and refunds.
 /// X3MC adds per-exchange object-store routing and two-tier shuffle segment coalescing RPCs.
 /// X3MD carries the completeness of file pruning counts in worker profiles.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3MD");
+/// X3ME adds the outgoing exchange column-encoding policy and column-encoded wire frames.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3ME");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
