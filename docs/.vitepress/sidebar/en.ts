@@ -149,6 +149,7 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       text: 'Distributed',
       items: [
         { text: 'Distributed execution', link: '/architecture/distributed' },
+        { text: 'Exchange integer encodings (design)', link: '/architecture/exchange-integer-encoding' },
         { text: 'Coordinator service and CLI', link: '/architecture/coordinator' },
         { text: 'Flock control plane', link: '/architecture/compute-control-plane' },
       ],
