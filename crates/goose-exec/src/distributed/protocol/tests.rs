@@ -1278,11 +1278,22 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
     }
 
     for policy in [
-        crate::ShuffleColumnEncoding::Off,
-        crate::ShuffleColumnEncoding::Auto,
-        crate::ShuffleColumnEncoding::ForceForBitPack,
-        crate::ShuffleColumnEncoding::ForceDeltaBitPack,
-        crate::ShuffleColumnEncoding::ForcePforFastLanes1024,
+        crate::ShuffleColumnEncoding::OFF,
+        crate::ShuffleColumnEncoding::AUTO,
+        crate::ShuffleColumnEncoding::from_bits(
+            goose_vector::WireColumnEncodingSet::FOR_BITPACK.bits(),
+        )
+        .unwrap(),
+        crate::ShuffleColumnEncoding::from_bits(
+            goose_vector::WireColumnEncodingSet::DELTA_BITPACK.bits(),
+        )
+        .unwrap(),
+        crate::ShuffleColumnEncoding::from_bits(
+            goose_vector::WireColumnEncodingSet::PFOR_FASTLANES_1024.bits(),
+        )
+        .unwrap(),
+        crate::ShuffleColumnEncoding::from_bits(goose_vector::WireColumnEncodingSet::LZ4.bits())
+            .unwrap(),
     ] {
         let mut p_out = out.clone();
         p_out.shuffle_column_encoding = policy;

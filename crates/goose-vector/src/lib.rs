@@ -193,6 +193,7 @@ pub use source::WireChunkCompression;
 pub use source::WireChunkSpan;
 pub use source::WireColumnCodec;
 pub use source::WireColumnEncoding;
+pub use source::WireColumnEncodingSet;
 pub use source::WireGrantEntry;
 pub use source::WorkerStorageProvider;
 pub use source::install_wire_chunk_compression;

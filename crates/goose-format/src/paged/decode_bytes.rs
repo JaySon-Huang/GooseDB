@@ -710,6 +710,32 @@ pub fn decode_plain_bytes_to_vector(
     Ok(finish_byte_views_vector(views, buffers, nulls, is_utf8))
 }
 
+/// Decodes an owned, uncompressed plain UTF8/Binary body (without a page null header) into a
+/// vector, transferring payload ownership into the string arena instead of copying it.
+pub fn decode_plain_bytes_owned_body(
+    raw: Vec<u8>,
+    num_rows: usize,
+    nulls: Option<Bitmap>,
+    is_utf8: bool,
+) -> Result<Vector, IoError> {
+    let mut tmp = Vec::new();
+    let (_, _, data_start) = parse_plain_bytes_header(&raw, num_rows)?;
+    let (views, _, used_slab) = build_plain_byte_views(
+        &raw,
+        data_start,
+        num_rows,
+        nulls.as_ref(),
+        is_utf8,
+        &mut tmp,
+    )?;
+    let buffers = if used_slab {
+        Arc::new(vec![StringBuffer::Owned(Arc::new(raw))])
+    } else {
+        Arc::new(Vec::new())
+    };
+    Ok(finish_byte_views_vector(views, buffers, nulls, is_utf8))
+}
+
 /// Zero-copy decoder for an owned decompressed `PageEncoding::Plain` Utf8/Binary page: transfers
 /// ownership of `raw` directly into `StringBuffer::Owned` with zero payload copying.
 pub fn decode_v2_plain_bytes_owned(

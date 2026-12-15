@@ -22,6 +22,8 @@ pub(crate) mod decode;
 mod decode_bytes;
 pub(crate) mod encode;
 mod encode_bytes;
+pub(crate) use self::decode_bytes::decode_plain_bytes_owned_body;
+pub(crate) use self::encode_bytes::encode_utf8_plain_body;
 pub(crate) mod fastlanes;
 mod index;
 pub(crate) mod pfor;

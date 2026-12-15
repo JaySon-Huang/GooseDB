@@ -917,6 +917,7 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
         Some(*b"X3C1"),
         Some(*b"X3T1"),
         Some(*b"X3MD"),
+        Some(*b"X3ME"),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -956,6 +957,7 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
         Some(*b"X3T1"),
         Some(*b"X3MA"),
         Some(*b"X3MD"),
+        Some(*b"X3ME"),
     ] {
         let mut bytes = open.clone();
         if let Some(marker) = marker {

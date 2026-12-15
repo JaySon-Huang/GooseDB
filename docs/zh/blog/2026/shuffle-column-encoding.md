@@ -129,11 +129,13 @@ GooseDB 的 exchange 使用列式的 `GooseFrame` 格式传输数据。与把一
 
 最后是把策略接进现有体系：
 
-- 新增 `shuffle_column_encoding` 配置，`auto` 为默认，`off` 作为 kill switch，另有 `for/delta/pfor` 用于测试和 benchmark；
+- 新增 `shuffle_column_encoding` 配置，使用紧凑的 allowlist 字符串：`auto` 默认允许 `integer=for,delta,pfor;string=lz4`，`off` 作为 kill switch，也支持 `integer=...;string=...` 只启用部分列编码；
 - 复用原有 `shuffle_compression` 的链路 gate，不额外发明一套链路判断；
 - 新增 shuffle 指标：`column_encoded_columns`、`column_raw_bytes`、`column_encoded_bytes`、`column_encode_cpu_ns`、`column_decode_cpu_ns`。
 
 需要强调的是：当前实现中列编码和 chunk 级 LZ4 是叠加关系。LZ4 仍然在后面做“严格变小才采用”的检查，只是前面列编码先把常见的整数列压小了一大截。因此下面的端到端实验测量的是“在原有 LZ4 基础上增加类型感知列编码还能带来多少额外收益”，而不是列编码取代 LZ4。
+
+在这套列编码框架上，当前实现也补上了字符串列的 `Lz4` 列编码：`Flat` 和 `Dictionary` 的 `Utf8/Binary` 列会尝试列级 LZ4，按真实 FLAT 序列化大小判断是否值得采用；chunk 中所有实质性列都被列编码覆盖时，发送端跳过整 chunk LZ4，存在未覆盖列时仍保留整 chunk LZ4 fallback。`shuffle_column_encoding` 也相应改为按类型配置 allowlist。
 
 ## 两机 + rustfs：TPC-H SF100 实测
 
@@ -206,11 +208,11 @@ FROM (
 
 1. **只测了 3 条 query**。目前只覆盖 `exchange_int`、`q09`、`q18`，还没有跑 TPC-H SF100 的其他 query，也没有跑 TPC-DS SF100。全量 121 条 query 的收益分布、计划差异和压缩率变化需要用同一套方法补齐。
 2. **还没有 AWS S3 + 跨 AZ / 限速链路的真实数据**。本次是两台本机所在网络的机器 + rustfs，链路 50 Gb/s、RTT 0.08 ms；还需要在真实 AWS S3、跨 AZ、带宽受限或 object-store shuffle 场景下验证。尤其是 object-store shuffle 模式下，请求延迟和范围读取的行为与 direct-TCP 完全不同。
-3. **Float/Double 仍未验证，字符串刚完成存储层微基准**。上面的字符串测试只覆盖了存储已有 codec 的压缩率和 CPU，还没有设计 exchange 的 wire codec、字典/符号表 sidecar 格式与选择逻辑；而且当前 `DictBitPack`/FSST 的等效吞吐仍低于 LZ4，需要先优化再判断是否适合替代通用压缩。浮点列方面，存储里已有 ALP/ALPFloat，但仍需补 microbenchmark 和 exchange 接入验证。整数列的结论不能直接推广到浮点和字符串。
+3. **Float/Double 仍未验证，字符串还需要继续优化和扩展**。字符串列已经接入列级 LZ4，并在全列覆盖时跳过整 chunk LZ4；但 `DictBitPack`/FSST 的等效吞吐目前仍低于 LZ4，需要先优化再判断是否值得加入列编码候选。浮点列方面，存储里已有 ALP/ALPFloat，但仍需补 microbenchmark 和 exchange 接入验证。整数列的结论不能直接推广到浮点和字符串。
 4. **优化 Auto 选择和自适应 gate**。包括降低候选评估 CPU、评估在已经完全列编码的 chunk 上跳过 LZ4 的收益，以及排查本次自适应模式在高速链路 + rustfs 扫描压力下判定波动的原因。其中一个值得探索的方向是：能否让 `GooseFrame` 格式或上游内存数据结构提前携带（或复用已有的计算）列级统计信息，比如值域 `min/max`、相邻差值范围、离群值比例、长游程等。拿到这些信息后，`auto` 可以跳过明显不合适的候选——例如值域位宽已经接近打满 64 bit 时直接跳过 FOR/PFOR——或对近似单调、差分范围很小的列优先尝试 DeltaBitPack，只在必要时再做局部采样验证；同样，per-peer 自适应 gate 也可以利用列级统计更早地估计编码收益，而不必等到实际编码后才看到结果。
 
 ## 结语
 
 上一篇博客的核心结论是：**压缩是否划算，取决于每条链路的每核带宽和编解码吞吐之间的竞争**。这篇的结果补充了另一半：当 shuffle 数据是列式格式时，通用 LZ4 并不是唯一的压缩手段；利用整数列的值域和相邻差值结构，FOR/Delta/PFOR 可以在保持高吞吐的同时把 wire bytes 再压低一个量级，从而扩大压缩收益区间。
 
-但类型感知编码同样不是“无脑开就赢”：它需要按数据采样选择、在收益不足时回退、控制 Auto 的评估成本，并且最终是否转化为 wall time 收益，仍然取决于链路带宽、CPU 预算和查询计划。下一步我们会把完整 TPC-H/TPC-DS、AWS S3 跨 AZ 场景以及浮点/字符串类型补齐，再看它在生产链路中的真实边界。
+但类型感知编码同样不是“无脑开就赢”：它需要按数据采样选择、在收益不足时回退、控制 Auto 的评估成本，并且最终是否转化为 wall time 收益，仍然取决于链路带宽、CPU 预算和查询计划。下一步我们会把完整 TPC-H/TPC-DS、AWS S3 跨 AZ 场景以及浮点类型、字符串的字典/FSST 编码补齐，再看它在生产链路中的真实边界。

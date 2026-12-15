@@ -29,7 +29,6 @@ use serde::Serialize;
 use serde::Serializer;
 
 use crate::cli::ProvisionerKind;
-use crate::cli::ShuffleColumnEncodingArg;
 use crate::cli::ShuffleCompressionArg;
 use crate::cli::ShuffleModeArg;
 use crate::cli::WorkerTransportArg;
@@ -235,7 +234,7 @@ pub struct ServerSection {
     pub auto_compact: Option<bool>,
     pub shuffle_mode: Option<ShuffleModeArg>,
     pub shuffle_compression: Option<ShuffleCompressionArg>,
-    pub shuffle_column_encoding: Option<ShuffleColumnEncodingArg>,
+    pub shuffle_column_encoding: Option<String>,
     pub shuffle_uri: Option<String>,
     pub state_uri: Option<String>,
     pub job_store_tier: Option<String>,

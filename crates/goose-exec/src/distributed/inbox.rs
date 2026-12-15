@@ -825,7 +825,7 @@ impl WorkerInbox {
         self.drain_exchange_wire_chunks_with_policy(
             job_id,
             exchange_id,
-            crate::ShuffleColumnEncoding::Auto,
+            crate::ShuffleColumnEncoding::AUTO,
         )
     }
 
@@ -856,18 +856,20 @@ impl WorkerInbox {
         // of materializing outside the limit.
         let mut charge = MemoryReservation::new(pool, "ShuffleDrain");
         let mut out = Vec::new();
-        let (column_encoding, forced_encoding) = column_encoding_policy.chunk_options(true);
+        let (allowed_encodings, forced_encoding) = column_encoding_policy.chunk_options(true);
         for (bid, queue) in ex.buckets {
             let mut encoder = goose_vector::RowVectorChunkEncoder::with_options(
                 goose_vector::ChunkEncodeOptions {
-                    column_encoding,
+                    allowed_encodings,
                     forced_encoding,
                     block_compress: true,
+                    skip_chunk_lz4_when_covered: !allowed_encodings.is_empty(),
                 },
             );
             let flush = |encoder: &mut goose_vector::RowVectorChunkEncoder, out: &mut Vec<_>| {
                 if encoder.batch_count() != 0 {
-                    let bytes = std::mem::take(encoder).finish_maybe_compressed(true);
+                    let compress = encoder.should_compress_chunk(true);
+                    let bytes = std::mem::take(encoder).finish_maybe_compressed(compress);
                     out.push((
                         bid,
                         LoadedChunk::Owned(HotChunk::WireBytes(ReceivedChunk::Bytes(bytes))),

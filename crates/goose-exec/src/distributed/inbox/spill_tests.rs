@@ -369,7 +369,9 @@ fn drain_keeps_earlier_hot_wire_charged_while_encoding_later_batches() {
             seen.store(true, Ordering::Release);
         }),
     }));
-    let frames = inbox.drain_exchange_wire_chunks(1, 3).unwrap();
+    let frames = inbox
+        .drain_exchange_wire_chunks_with_policy(1, 3, crate::ShuffleColumnEncoding::OFF)
+        .unwrap();
     assert!(observed.load(Ordering::Acquire));
     assert_eq!(frames[0].1.as_ptr(), pointer);
     assert_eq!(frames.len(), 2);

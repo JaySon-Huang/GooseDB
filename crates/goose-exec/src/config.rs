@@ -47,38 +47,228 @@ pub enum ShuffleWireCompression {
     Never,
 }
 
-/// Per-column integer encoding policy for exchange frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ShuffleColumnEncoding {
-    /// Never emit column-encoded frames; decoders still accept them.
-    Off,
-    /// Emit column-encoded frames whenever the chunk-level compression gate is enabled.
-    #[default]
-    Auto,
-    /// Test/benchmark override: force `ForBitPack` on every eligible flat integer column.
-    ForceForBitPack,
-    /// Test/benchmark override: force `DeltaBitPack` on every eligible flat integer column.
-    ForceDeltaBitPack,
-    /// Test/benchmark override: force `PforFastLanes1024` on every eligible flat integer column.
-    ForcePforFastLanes1024,
+/// Per-column encoding allowlist for exchange frames.
+///
+/// The compact configuration string supports `auto`, `off`, and explicit per-type allowlists:
+/// `integer=for,delta,pfor;string=lz4`. Unspecified categories are disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShuffleColumnEncoding {
+    allowed: goose_vector::WireColumnEncodingSet,
+}
+
+impl Default for ShuffleColumnEncoding {
+    fn default() -> Self {
+        Self::AUTO
+    }
 }
 
 impl ShuffleColumnEncoding {
+    /// No column encoding; existing chunk-level compression behavior is preserved.
+    pub const OFF: Self = Self {
+        allowed: goose_vector::WireColumnEncodingSet::NONE,
+    };
+    /// Default allowlist: all integer encodings and string LZ4.
+    pub const AUTO: Self = Self {
+        allowed: goose_vector::WireColumnEncodingSet::ALL,
+    };
+
+    pub const fn allowed(self) -> goose_vector::WireColumnEncodingSet {
+        self.allowed
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.allowed.bits()
+    }
+
+    pub const fn from_bits(bits: u16) -> Option<Self> {
+        match goose_vector::WireColumnEncodingSet::from_bits(bits) {
+            Some(allowed) => Some(Self { allowed }),
+            None => None,
+        }
+    }
+
     /// Resolves this policy for a chunk whose wire-compression gate is `gate`.
-    pub fn chunk_options(self, gate: bool) -> (bool, Option<goose_vector::WireColumnEncoding>) {
+    pub fn chunk_options(
+        self,
+        gate: bool,
+    ) -> (
+        goose_vector::WireColumnEncodingSet,
+        Option<goose_vector::WireColumnEncoding>,
+    ) {
         if !gate {
-            return (false, None);
+            return (goose_vector::WireColumnEncodingSet::NONE, None);
         }
-        match self {
-            Self::Off => (false, None),
-            Self::Auto => (true, None),
-            Self::ForceForBitPack => (true, Some(goose_vector::WireColumnEncoding::ForBitPack)),
-            Self::ForceDeltaBitPack => (true, Some(goose_vector::WireColumnEncoding::DeltaBitPack)),
-            Self::ForcePforFastLanes1024 => (
-                true,
-                Some(goose_vector::WireColumnEncoding::PforFastLanes1024),
-            ),
+        (self.allowed, None)
+    }
+
+    /// Whether a covered chunk may skip whole-chunk LZ4 when this policy is active.
+    pub const fn skips_covered_chunk_lz4(self) -> bool {
+        !self.allowed.is_empty()
+    }
+}
+
+impl std::fmt::Display for ShuffleColumnEncoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use goose_vector::WireColumnEncodingSet as Set;
+        let allowed = self.allowed;
+        if allowed == Set::ALL {
+            return f.write_str("auto");
         }
+        if allowed.is_empty() {
+            return f.write_str("off");
+        }
+        let mut integer = Vec::new();
+        if allowed.contains(goose_vector::WireColumnEncoding::ForBitPack) {
+            integer.push("for");
+        }
+        if allowed.contains(goose_vector::WireColumnEncoding::DeltaBitPack) {
+            integer.push("delta");
+        }
+        if allowed.contains(goose_vector::WireColumnEncoding::PforFastLanes1024) {
+            integer.push("pfor");
+        }
+        let mut string = Vec::new();
+        if allowed.contains(goose_vector::WireColumnEncoding::Lz4) {
+            string.push("lz4");
+        }
+        let integer_text = if integer.is_empty() {
+            "none".to_string()
+        } else {
+            integer.join(",")
+        };
+        let string_text = if string.is_empty() {
+            "none".to_string()
+        } else {
+            string.join(",")
+        };
+        write!(f, "integer={integer_text};string={string_text}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShuffleColumnEncodingParseError(String);
+
+impl std::fmt::Display for ShuffleColumnEncodingParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ShuffleColumnEncodingParseError {}
+
+impl std::str::FromStr for ShuffleColumnEncoding {
+    type Err = ShuffleColumnEncodingParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        use goose_vector::WireColumnEncoding;
+        use goose_vector::WireColumnEncodingSet as Set;
+        let err = |message: String| ShuffleColumnEncodingParseError(message);
+        let text = raw.trim();
+        if text.is_empty() {
+            return Err(err("empty shuffle_column_encoding value".to_string()));
+        }
+        match text.to_ascii_lowercase().as_str() {
+            "auto" => return Ok(Self::AUTO),
+            "off" | "none" => return Ok(Self::OFF),
+            _ => {}
+        }
+        let mut integer_seen = false;
+        let mut string_seen = false;
+        let mut allowed = Set::NONE;
+        for segment in text.split(';') {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                return Err(err("empty segment in shuffle_column_encoding".to_string()));
+            }
+            let Some((key, value)) = segment.split_once('=') else {
+                return Err(err(format!(
+                    "invalid shuffle_column_encoding segment {segment:?}; expected key=allowlist"
+                )));
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(err(format!(
+                    "empty allowlist for shuffle_column_encoding key {key:?}; use none"
+                )));
+            }
+            let tokens: Vec<String> = value
+                .split(',')
+                .map(|token| token.trim().to_ascii_lowercase())
+                .collect();
+            if tokens.iter().any(|token| token.is_empty()) {
+                return Err(err(format!(
+                    "empty token in shuffle_column_encoding key {key:?}"
+                )));
+            }
+            if tokens.len() > 1 && tokens.iter().any(|token| token == "none") {
+                return Err(err(format!(
+                    "none cannot be combined with other values for shuffle_column_encoding key {key:?}"
+                )));
+            }
+            match key.as_str() {
+                "integer" => {
+                    if integer_seen {
+                        return Err(err(
+                            "duplicate integer key in shuffle_column_encoding".to_string()
+                        ));
+                    }
+                    integer_seen = true;
+                    if tokens.len() == 1 && tokens[0] == "none" {
+                        continue;
+                    }
+                    for token in &tokens {
+                        let encoding = match token.as_str() {
+                            "for" | "for-bitpack" => WireColumnEncoding::ForBitPack,
+                            "delta" | "delta-bitpack" => WireColumnEncoding::DeltaBitPack,
+                            "pfor" | "pfor-fastlanes-1024" => WireColumnEncoding::PforFastLanes1024,
+                            other => {
+                                return Err(err(format!(
+                                    "unknown integer column encoding {other:?}; expected for, delta, pfor, or none"
+                                )));
+                            }
+                        };
+                        if allowed.contains(encoding) {
+                            return Err(err(
+                                "duplicate integer column encoding token in shuffle_column_encoding"
+                                    .to_string(),
+                            ));
+                        }
+                        allowed = allowed.insert(encoding);
+                    }
+                }
+                "string" => {
+                    if string_seen {
+                        return Err(err(
+                            "duplicate string key in shuffle_column_encoding".to_string()
+                        ));
+                    }
+                    string_seen = true;
+                    if tokens.len() == 1 && tokens[0] == "none" {
+                        continue;
+                    }
+                    for token in &tokens {
+                        if token != "lz4" {
+                            return Err(err(format!(
+                                "unknown string column encoding {token:?}; expected lz4 or none"
+                            )));
+                        }
+                        if allowed.contains(WireColumnEncoding::Lz4) {
+                            return Err(err(
+                                "duplicate string column encoding token lz4".to_string()
+                            ));
+                        }
+                        allowed = allowed.insert(WireColumnEncoding::Lz4);
+                    }
+                }
+                other => {
+                    return Err(err(format!(
+                        "unknown shuffle_column_encoding key {other:?}; expected integer or string"
+                    )));
+                }
+            }
+        }
+        Ok(Self { allowed })
     }
 }
 
@@ -268,7 +458,7 @@ impl Default for ExecutionConfig {
             stage_execution_mode: StageExecutionMode::Auto,
             shuffle_mode: ShuffleMode::Auto,
             shuffle_wire_compression: ShuffleWireCompression::Auto,
-            shuffle_column_encoding: ShuffleColumnEncoding::Auto,
+            shuffle_column_encoding: ShuffleColumnEncoding::default(),
             shuffle_uri: None,
             shuffle_credentials: Vec::new(),
             object_store_coalesce_min_producers: 16,
@@ -517,5 +707,71 @@ mod tests {
             assert_eq!(cfg.exchange_credit_window_bytes, 128 * MIB);
             assert_eq!(cfg.target_morsel_bytes(), 32 * MIB);
         }
+    }
+    #[test]
+    fn shuffle_column_encoding_allowlist_parses_displays_and_serializes_bits() {
+        use goose_vector::WireColumnEncoding;
+        use goose_vector::WireColumnEncodingSet as Set;
+
+        let auto: ShuffleColumnEncoding = "auto".parse().unwrap();
+        assert_eq!(auto, ShuffleColumnEncoding::AUTO);
+        assert_eq!(auto.allowed(), Set::ALL);
+        assert_eq!(auto.to_string(), "auto");
+        let off: ShuffleColumnEncoding = " OFF ".parse().unwrap();
+        assert_eq!(off, ShuffleColumnEncoding::OFF);
+        assert_eq!(off.allowed(), Set::NONE);
+        assert_eq!(off.to_string(), "off");
+
+        let explicit: ShuffleColumnEncoding = "integer=for,delta,pfor;string=lz4".parse().unwrap();
+        assert_eq!(explicit, ShuffleColumnEncoding::AUTO);
+        let mixed: ShuffleColumnEncoding = "integer=for;string=lz4".parse().unwrap();
+        assert_eq!(mixed.allowed(), Set::FOR_BITPACK.union(Set::LZ4));
+        assert_eq!(mixed.to_string(), "integer=for;string=lz4");
+        assert_eq!(
+            "integer=none;string=lz4"
+                .parse::<ShuffleColumnEncoding>()
+                .unwrap()
+                .allowed(),
+            Set::LZ4
+        );
+        assert_eq!(
+            "string=lz4"
+                .parse::<ShuffleColumnEncoding>()
+                .unwrap()
+                .allowed(),
+            Set::LZ4
+        );
+        assert_eq!(
+            "integer=for"
+                .parse::<ShuffleColumnEncoding>()
+                .unwrap()
+                .allowed(),
+            Set::FOR_BITPACK
+        );
+        assert_eq!(
+            ShuffleColumnEncoding::from_bits(Set::ALL.bits()).unwrap(),
+            auto
+        );
+        assert!(ShuffleColumnEncoding::from_bits(0x8000).is_none());
+        assert_eq!(auto.chunk_options(false), (Set::NONE, None));
+        assert_eq!(auto.chunk_options(true), (Set::ALL, None));
+        assert!(auto.skips_covered_chunk_lz4());
+        assert!(!off.skips_covered_chunk_lz4());
+
+        for raw in [
+            "",
+            "for",
+            "lz4",
+            "integer=for,bogus",
+            "integer=for,,delta",
+            "integer=none,for",
+            "integer=for;integer=delta",
+            "unknown=lz4",
+            "integer=",
+            "string=dict",
+        ] {
+            assert!(raw.parse::<ShuffleColumnEncoding>().is_err(), "{raw:?}");
+        }
+        assert_eq!(WireColumnEncoding::Lz4.tag(), 7);
     }
 }

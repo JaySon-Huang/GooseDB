@@ -77,12 +77,21 @@ pub struct ChunkDecodeStats {
 /// Options for building a wire chunk.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ChunkEncodeOptions {
-    /// Enable exchange integer column encodings while frames are pushed.
-    pub column_encoding: bool,
+    /// Encodings the per-column codec may select while frames are pushed.
+    pub allowed_encodings: crate::source::WireColumnEncodingSet,
     /// Test/benchmark override that forces one column encoding instead of selecting.
     pub forced_encoding: Option<crate::source::WireColumnEncoding>,
     /// Compress the finished chunk with the installed block codec when it shrinks.
     pub block_compress: bool,
+    /// Skip whole-chunk block compression when every material column was emitted with a
+    /// column encoding.
+    pub skip_chunk_lz4_when_covered: bool,
+}
+
+impl ChunkEncodeOptions {
+    pub const fn column_encoding_enabled(&self) -> bool {
+        !self.allowed_encodings.is_empty() || self.forced_encoding.is_some()
+    }
 }
 
 /// Incrementally encodes morsels from one physical exchange as length-prefixed [`GooseFrame`]s.
@@ -95,6 +104,7 @@ pub struct RowVectorChunkEncoder {
     column_raw_bytes: u64,
     column_encoded_bytes: u64,
     column_decoded_bytes: u64,
+    uncovered_material_columns: u64,
     column_encode_cpu_ns: Option<u64>,
 }
 
@@ -114,6 +124,7 @@ impl RowVectorChunkEncoder {
             column_raw_bytes: 0,
             column_encoded_bytes: 0,
             column_decoded_bytes: 0,
+            uncovered_material_columns: 0,
             column_encode_cpu_ns: None,
         }
     }
@@ -131,13 +142,17 @@ impl RowVectorChunkEncoder {
         }
         let initial = self.buf.len();
         if self.buf.is_empty() {
-            let header_len = if self.options.column_encoding { 12 } else { 4 };
+            let header_len = if self.options.column_encoding_enabled() {
+                12
+            } else {
+                4
+            };
             self.buf.resize(header_len, 0);
         }
         let len_pos = self.buf.len();
         write_u32(&mut self.buf, 0);
         let frame_options = crate::frame::FrameEncodeOptions {
-            column_encoding: self.options.column_encoding,
+            allowed_encodings: self.options.allowed_encodings,
             forced_encoding: self.options.forced_encoding,
         };
         let result =
@@ -165,6 +180,9 @@ impl RowVectorChunkEncoder {
                 self.column_decoded_bytes = self
                     .column_decoded_bytes
                     .saturating_add(stats.decoded_column_bytes as u64);
+                self.uncovered_material_columns = self
+                    .uncovered_material_columns
+                    .saturating_add(stats.uncovered_material_columns as u64);
                 if let Some(ns) = stats.column_encode_cpu_ns {
                     self.column_encode_cpu_ns =
                         Some(self.column_encode_cpu_ns.unwrap_or(0).saturating_add(ns));
@@ -190,6 +208,7 @@ impl RowVectorChunkEncoder {
         let previous_raw = self.column_raw_bytes;
         let previous_encoded = self.column_encoded_bytes;
         let previous_decoded = self.column_decoded_bytes;
+        let previous_uncovered = self.uncovered_material_columns;
         let previous_cpu = self.column_encode_cpu_ns;
         self.try_push(batch)?;
         let peak = self
@@ -209,6 +228,7 @@ impl RowVectorChunkEncoder {
         self.column_raw_bytes = previous_raw;
         self.column_encoded_bytes = previous_encoded;
         self.column_decoded_bytes = previous_decoded;
+        self.uncovered_material_columns = previous_uncovered;
         self.column_encode_cpu_ns = previous_cpu;
         Ok(false)
     }
@@ -237,6 +257,20 @@ impl RowVectorChunkEncoder {
         self.column_encode_cpu_ns
     }
 
+    pub fn uncovered_material_columns(&self) -> u64 {
+        self.uncovered_material_columns
+    }
+
+    /// Resolves whether the chunk should attempt whole-chunk block compression. When the
+    /// column-encoding policy is active and every material column was covered, skip the chunk
+    /// compression attempt; otherwise preserve the normal fallback.
+    pub fn should_compress_chunk(&self, requested: bool) -> bool {
+        requested
+            && !(self.options.skip_chunk_lz4_when_covered
+                && self.options.column_encoding_enabled()
+                && self.uncovered_material_columns == 0)
+    }
+
     /// Retained allocation for the encoded chunk, including spare capacity.
     pub fn capacity_bytes(&self) -> usize {
         self.buf.capacity()
@@ -255,10 +289,11 @@ impl RowVectorChunkEncoder {
     /// [`crate::wire_chunk_compression`] when `compress` is `true`, raw frame bytes `>= 1024`,
     /// and the compressed representation is strictly smaller than the uncompressed buffer.
     pub fn finish_maybe_compressed(mut self, compress: bool) -> Vec<u8> {
+        let compress = self.should_compress_chunk(compress);
         if self.batch_count == 0 {
             return 0u32.to_le_bytes().to_vec();
         }
-        let column_encoded = self.options.column_encoding;
+        let column_encoded = self.options.column_encoding_enabled();
         let header_len = if column_encoded { 12 } else { 4 };
         if compress
             && self.buf.len() >= header_len + MIN_COMPRESS_RAW_BYTES
@@ -675,5 +710,50 @@ mod chunk_tests {
         let err = decode_row_vector_chunk(&wire).unwrap_err();
         assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
         assert!(err.message.contains("Dictionary key"));
+    }
+    #[test]
+    fn covered_chunks_skip_block_compression_but_uncovered_chunks_keep_fallback() {
+        let constant_schema = Arc::new(Schema::new(vec![Field::new("c", DataType::Int64, false)]));
+        let constant_batch = RowVector::new(
+            constant_schema,
+            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), 64))],
+        )
+        .unwrap();
+        let options = ChunkEncodeOptions {
+            allowed_encodings: crate::source::WireColumnEncodingSet::ALL,
+            forced_encoding: None,
+            block_compress: true,
+            skip_chunk_lz4_when_covered: true,
+        };
+        let mut covered = RowVectorChunkEncoder::with_options(options);
+        covered.push(&constant_batch);
+        assert_eq!(covered.uncovered_material_columns(), 0);
+        assert!(!covered.should_compress_chunk(true));
+        let bytes = covered.finish_maybe_compressed(true);
+        let header = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        assert_ne!(header & COLUMN_ENCODED_CHUNK_FLAG, 0);
+        assert_eq!(header & COMPRESSED_CHUNK_FLAG, 0);
+        assert_eq!(
+            decode_row_vector_chunk(&bytes).unwrap(),
+            vec![constant_batch]
+        );
+
+        let flat_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let flat_batch = RowVector::new(
+            flat_schema,
+            vec![Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..64).map(|_| ScalarValue::Int64(7)).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            )],
+        )
+        .unwrap();
+        let mut uncovered = RowVectorChunkEncoder::with_options(options);
+        uncovered.push(&flat_batch);
+        assert!(uncovered.uncovered_material_columns() > 0);
+        assert!(uncovered.should_compress_chunk(true));
+        assert!(!uncovered.should_compress_chunk(false));
     }
 }

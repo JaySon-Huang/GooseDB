@@ -141,8 +141,13 @@ impl WireChunkCompression for Lz4WireChunkCompression {
 pub struct FormatWireColumnCodec;
 
 impl WireColumnCodec for FormatWireColumnCodec {
-    fn choose(&self, data_type: &DataType, column: &FlatVector) -> Option<WireColumnEncoding> {
-        goose_format::exchange::choose_encoding(data_type, column)
+    fn choose(
+        &self,
+        data_type: &DataType,
+        column: &FlatVector,
+        allowed: goose_vector::WireColumnEncodingSet,
+    ) -> Option<WireColumnEncoding> {
+        goose_format::exchange::choose_encoding(data_type, column, allowed)
     }
 
     fn encode(
@@ -153,6 +158,17 @@ impl WireColumnCodec for FormatWireColumnCodec {
         out: &mut Vec<u8>,
     ) -> exn::Result<(), VectorError> {
         goose_format::exchange::encode_column(encoding, data_type, column, out)
+    }
+
+    fn decoded_column_bytes(
+        &self,
+        encoding: WireColumnEncoding,
+        data_type: &DataType,
+        body: &[u8],
+        num_rows: usize,
+        nulls: Option<&Bitmap>,
+    ) -> exn::Result<usize, VectorError> {
+        goose_format::exchange::decoded_column_bytes(encoding, data_type, body, num_rows, nulls)
     }
 
     fn decode(
@@ -700,9 +716,10 @@ mod tests {
             let wire = encode_row_vector_chunk_with_options(
                 std::slice::from_ref(&batch),
                 ChunkEncodeOptions {
-                    column_encoding: true,
+                    allowed_encodings: goose_vector::WireColumnEncodingSet::ALL,
                     forced_encoding: forced,
                     block_compress: false,
+                    skip_chunk_lz4_when_covered: false,
                 },
             );
             let header = u32::from_le_bytes(wire[0..4].try_into().unwrap());
@@ -721,9 +738,10 @@ mod tests {
         let compressed = encode_row_vector_chunk_with_options(
             std::slice::from_ref(&batch),
             ChunkEncodeOptions {
-                column_encoding: true,
+                allowed_encodings: goose_vector::WireColumnEncodingSet::ALL,
                 forced_encoding: None,
                 block_compress: true,
+                skip_chunk_lz4_when_covered: false,
             },
         );
         let header = u32::from_le_bytes(compressed[0..4].try_into().unwrap());
@@ -805,9 +823,10 @@ mod tests {
             Some(WireColumnEncoding::PforFastLanes1024),
         ] {
             let options = ChunkEncodeOptions {
-                column_encoding: true,
+                allowed_encodings: goose_vector::WireColumnEncodingSet::ALL,
                 forced_encoding: forced,
                 block_compress: false,
+                skip_chunk_lz4_when_covered: false,
             };
             let first = encode_row_vector_chunk_with_options(std::slice::from_ref(&batch), options);
             let second =
@@ -858,7 +877,7 @@ mod tests {
             &int_batch,
             &mut frame,
             FrameEncodeOptions {
-                column_encoding: true,
+                allowed_encodings: goose_vector::WireColumnEncodingSet::ALL,
                 forced_encoding: Some(WireColumnEncoding::ForBitPack),
             },
         )
@@ -871,5 +890,126 @@ mod tests {
             decode_row_vector_chunk(&unflagged).unwrap_err().code,
             ErrorCode::DataCorruption
         );
+    }
+
+    #[test]
+    fn string_lz4_column_encoding_and_chunk_skip() {
+        use goose_vector::Bitmap;
+        use goose_vector::COLUMN_ENCODED_CHUNK_FLAG;
+        use goose_vector::COMPRESSED_CHUNK_FLAG;
+        use goose_vector::ChunkEncodeOptions;
+        use goose_vector::DictionaryVector;
+        use goose_vector::WireColumnEncodingSet;
+        use goose_vector::decode_row_vector_chunk;
+        use goose_vector::encode_row_vector_chunk_with_options;
+        use goose_vector::row_vector_chunk_decode_reservation;
+
+        ensure_wire_codecs();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, true),
+        ]));
+        let n = 4096usize;
+        let ids: Vec<ScalarValue> = (0..n as i64).map(ScalarValue::Int64).collect();
+        let tags: Vec<ScalarValue> = (0..n)
+            .map(|i| {
+                if i % 31 == 0 {
+                    ScalarValue::Null(DataType::Utf8)
+                } else {
+                    ScalarValue::Utf8(format!("group-{}", i % 7))
+                }
+            })
+            .collect();
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Utf8, &tags).unwrap()),
+            ],
+        )
+        .unwrap();
+
+        // All material columns covered -> skip whole-chunk LZ4 even though block_compress=true.
+        let covered = encode_row_vector_chunk_with_options(
+            std::slice::from_ref(&batch),
+            ChunkEncodeOptions {
+                allowed_encodings: WireColumnEncodingSet::ALL,
+                forced_encoding: None,
+                block_compress: true,
+                skip_chunk_lz4_when_covered: true,
+            },
+        );
+        let header = u32::from_le_bytes(covered[..4].try_into().unwrap());
+        assert_ne!(header & COLUMN_ENCODED_CHUNK_FLAG, 0);
+        assert_eq!(header & COMPRESSED_CHUNK_FLAG, 0);
+        let hint = u64::from_le_bytes(covered[4..12].try_into().unwrap());
+        assert!(hint > 0);
+        assert_eq!(
+            decode_row_vector_chunk(&covered).unwrap(),
+            vec![batch.clone()]
+        );
+        assert!(
+            row_vector_chunk_decode_reservation(&covered).unwrap() >= covered.len() + hint as usize
+        );
+
+        // String column not allowed -> uncovered -> whole-chunk LZ4 fallback still applies.
+        let fallback = encode_row_vector_chunk_with_options(
+            std::slice::from_ref(&batch),
+            ChunkEncodeOptions {
+                allowed_encodings: WireColumnEncodingSet::ALL_INTEGER,
+                forced_encoding: None,
+                block_compress: true,
+                skip_chunk_lz4_when_covered: true,
+            },
+        );
+        let header = u32::from_le_bytes(fallback[..4].try_into().unwrap());
+        assert_ne!(header & COLUMN_ENCODED_CHUNK_FLAG, 0);
+        assert_ne!(header & COMPRESSED_CHUNK_FLAG, 0);
+        assert_eq!(decode_row_vector_chunk(&fallback).unwrap(), vec![batch]);
+        let reservation = row_vector_chunk_decode_reservation(&fallback).unwrap();
+        assert!(reservation >= fallback.len());
+
+        // Dictionary strings are covered too: the LZ4-flat candidate can win and decodes by value.
+        let dict_schema = Arc::new(Schema::new(vec![Field::new("tag", DataType::Utf8, false)]));
+        let values = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("north".into()),
+                    ScalarValue::Utf8("south".into()),
+                ],
+            )
+            .unwrap(),
+        );
+        let indices: Vec<u32> = (0..n as u32).map(|i| i % 2).collect();
+        let dict_col = Arc::new(Vector::Dictionary(DictionaryVector {
+            indices: goose_vector::AlignedBuffer::from_slice(&indices),
+            values,
+            nulls: Some(Bitmap::from_bools(
+                &(0..n).map(|i| i % 19 != 0).collect::<Vec<_>>(),
+            )),
+        }));
+        let dict_batch = RowVector::new(dict_schema, vec![dict_col]).unwrap();
+        let dict_wire = encode_row_vector_chunk_with_options(
+            std::slice::from_ref(&dict_batch),
+            ChunkEncodeOptions {
+                allowed_encodings: WireColumnEncodingSet::LZ4,
+                forced_encoding: None,
+                block_compress: true,
+                skip_chunk_lz4_when_covered: true,
+            },
+        );
+        let header = u32::from_le_bytes(dict_wire[..4].try_into().unwrap());
+        assert_ne!(header & COLUMN_ENCODED_CHUNK_FLAG, 0);
+        assert_eq!(header & COMPRESSED_CHUNK_FLAG, 0);
+        let decoded = decode_row_vector_chunk(&dict_wire).unwrap();
+        assert_eq!(decoded.len(), 1);
+        for row in 0..n {
+            assert_eq!(
+                decoded[0].column(0).get_scalar(row),
+                dict_batch.column(0).get_scalar(row),
+                "row {row}"
+            );
+        }
     }
 }

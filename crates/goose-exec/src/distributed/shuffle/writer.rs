@@ -522,7 +522,7 @@ impl DriverShuffleWriter<'_> {
             let workspace = goose_vector::GooseFrame::encode_workspace_bound_with_options(
                 &piece,
                 goose_vector::FrameEncodeOptions {
-                    column_encoding: encode_options.column_encoding,
+                    allowed_encodings: encode_options.allowed_encodings,
                     forced_encoding: encode_options.forced_encoding,
                 },
             )
@@ -629,6 +629,7 @@ impl DriverShuffleWriter<'_> {
             && charge
                 .try_grow(encoder.encoded_bytes().saturating_mul(3))
                 .is_ok();
+        let compress = encoder.should_compress_chunk(compress);
         let raw_bytes = encoder.encoded_bytes();
         let column_encoded_columns = encoder.column_encoded_columns();
         let column_raw_bytes = encoder.column_raw_bytes();

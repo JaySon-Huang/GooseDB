@@ -116,11 +116,12 @@ pub(super) fn sender(
                 if slice.active_rows() == 0 {
                     break None;
                 }
-                let (column_encoding, forced_encoding) = column_encoding_policy.chunk_options(true);
+                let (allowed_encodings, forced_encoding) =
+                    column_encoding_policy.chunk_options(true);
                 let workspace = GooseFrame::encode_workspace_bound_with_options(
                     &slice,
                     goose_vector::FrameEncodeOptions {
-                        column_encoding,
+                        allowed_encodings,
                         forced_encoding,
                     },
                 )
@@ -140,15 +141,17 @@ pub(super) fn sender(
                 }
                 let mut encoder =
                     RowVectorChunkEncoder::with_options(goose_vector::ChunkEncodeOptions {
-                        column_encoding,
+                        allowed_encodings,
                         forced_encoding,
                         block_compress: false,
+                        skip_chunk_lz4_when_covered: !allowed_encodings.is_empty(),
                     });
                 encoder.try_push(&slice).map_err(ExecError::from_vector)?;
                 charge.try_resize(encoder.capacity_bytes())?;
                 let compress = charge
                     .try_grow(encoder.encoded_bytes().saturating_mul(3))
                     .is_ok();
+                let compress = encoder.should_compress_chunk(compress);
                 let bytes = encoder.finish_maybe_compressed(compress);
                 charge.try_resize(bytes.capacity())?;
                 if count == 1 || bytes.len() <= TARGET_BYTES {
@@ -274,7 +277,7 @@ mod tests {
                 ResultChannel::Tcp(worker),
                 Arc::default(),
                 MemoryPool::new(1 << 20),
-                crate::ShuffleColumnEncoding::Off,
+                crate::ShuffleColumnEncoding::OFF,
             );
             let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
             let batch = RowVector::new(
@@ -326,7 +329,7 @@ mod tests {
                 ResultChannel::Tcp(worker),
                 flag,
                 MemoryPool::new(1 << 20),
-                crate::ShuffleColumnEncoding::Off,
+                crate::ShuffleColumnEncoding::OFF,
             );
             send(batch.clone()).unwrap();
             sent.send(()).unwrap();

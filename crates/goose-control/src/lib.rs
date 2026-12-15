@@ -222,7 +222,7 @@ impl Default for ControlPlaneConfig {
             memory_limit_bytes: None,
             shuffle_mode: goose_exec::ShuffleMode::Auto,
             shuffle_wire_compression: goose_exec::ShuffleWireCompression::Auto,
-            shuffle_column_encoding: goose_exec::ShuffleColumnEncoding::Auto,
+            shuffle_column_encoding: goose_exec::ShuffleColumnEncoding::default(),
             shuffle_uri: None,
             shuffle_credentials: None,
             state_credentials: None,

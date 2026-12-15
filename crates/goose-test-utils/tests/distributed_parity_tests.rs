@@ -2714,6 +2714,8 @@ fn shuffle_wire_compression_policy_toggles_lz4_and_preserves_parity() {
 
     let mut base_cfg = ExecutionConfig::default().with_num_drivers(2);
     base_cfg.pipeline_overlap_enabled = false;
+    // Isolate the chunk-level compression policy from column encoding coverage/skip behavior.
+    base_cfg.shuffle_column_encoding = goose_exec::ShuffleColumnEncoding::OFF;
     let mut local = SessionContext::with_config(base_cfg.clone());
     local.register_memory(
         "t",
@@ -2767,8 +2769,9 @@ fn shuffle_column_encoding_forced_modes_preserve_parity_and_emit_metrics() {
         Field::new("v", DataType::Int64, false),
     ]);
     let n = 20_000usize;
+    // Keep enough rows per frame for PforFastLanes1024 to be a valid candidate.
     let ks: Vec<_> = (0..n)
-        .map(|i| ScalarValue::Int64((i % 1_000) as i64))
+        .map(|i| ScalarValue::Int64((i % 20_000) as i64))
         .collect();
     let vs: Vec<_> = (0..n)
         .map(|i| ScalarValue::Int64((i % 97) as i64 * 1_000))
@@ -2782,12 +2785,27 @@ fn shuffle_column_encoding_forced_modes_preserve_parity_and_emit_metrics() {
 
     let workers = TestWorkerCluster::start(2, &base_cfg);
     for (column_policy, expect_columns) in [
-        (goose_exec::ShuffleColumnEncoding::Off, false),
-        (goose_exec::ShuffleColumnEncoding::Auto, true),
-        (goose_exec::ShuffleColumnEncoding::ForceForBitPack, true),
-        (goose_exec::ShuffleColumnEncoding::ForceDeltaBitPack, true),
+        (goose_exec::ShuffleColumnEncoding::OFF, false),
+        (goose_exec::ShuffleColumnEncoding::AUTO, true),
         (
-            goose_exec::ShuffleColumnEncoding::ForcePforFastLanes1024,
+            goose_exec::ShuffleColumnEncoding::from_bits(
+                goose_vector::WireColumnEncodingSet::FOR_BITPACK.bits(),
+            )
+            .unwrap(),
+            true,
+        ),
+        (
+            goose_exec::ShuffleColumnEncoding::from_bits(
+                goose_vector::WireColumnEncodingSet::DELTA_BITPACK.bits(),
+            )
+            .unwrap(),
+            true,
+        ),
+        (
+            goose_exec::ShuffleColumnEncoding::from_bits(
+                goose_vector::WireColumnEncodingSet::PFOR_FASTLANES_1024.bits(),
+            )
+            .unwrap(),
             true,
         ),
     ] {

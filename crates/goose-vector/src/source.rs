@@ -1322,7 +1322,7 @@ pub fn wire_chunk_compression() -> Option<Arc<dyn WireChunkCompression>> {
         .map(|codec| codec.0.clone())
 }
 
-/// Per-column integer encoding tags carried in `GooseFrame` column metadata.
+/// Per-column encoding tags carried in `GooseFrame` column metadata.
 ///
 /// Tags 0–3 stay reserved for the frame's built-in `NULL`/`FLAT`/`CONSTANT`/`DICTIONARY`
 /// encodings; these tags are additive to `GSF1` and are rejected by readers that do not know them.
@@ -1331,6 +1331,7 @@ pub enum WireColumnEncoding {
     ForBitPack,
     DeltaBitPack,
     PforFastLanes1024,
+    Lz4,
 }
 
 impl WireColumnEncoding {
@@ -1339,6 +1340,7 @@ impl WireColumnEncoding {
             Self::ForBitPack => 4,
             Self::DeltaBitPack => 5,
             Self::PforFastLanes1024 => 6,
+            Self::Lz4 => 7,
         }
     }
 
@@ -1347,19 +1349,83 @@ impl WireColumnEncoding {
             4 => Some(Self::ForBitPack),
             5 => Some(Self::DeltaBitPack),
             6 => Some(Self::PforFastLanes1024),
+            7 => Some(Self::Lz4),
             _ => None,
         }
     }
 }
 
-/// Pluggable per-column integer codec for exchange [`crate::GooseFrame`] payloads.
+/// Set of wire column encodings allowed by the exchange policy.
 ///
-/// The trait lives in `goose-vector` so the frame layer can encode and decode integer columns
+/// The set is deliberately a compact bitmask so it can travel in protocol metadata and be
+/// checked by both the frame layer and the injected codec implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct WireColumnEncodingSet(u16);
+
+impl WireColumnEncodingSet {
+    pub const NONE: Self = Self(0);
+    pub const FOR_BITPACK: Self = Self(1 << 0);
+    pub const DELTA_BITPACK: Self = Self(1 << 1);
+    pub const PFOR_FASTLANES_1024: Self = Self(1 << 2);
+    pub const LZ4: Self = Self(1 << 3);
+    pub const ALL_INTEGER: Self =
+        Self(Self::FOR_BITPACK.0 | Self::DELTA_BITPACK.0 | Self::PFOR_FASTLANES_1024.0);
+    pub const ALL: Self = Self(Self::ALL_INTEGER.0 | Self::LZ4.0);
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub const fn from_bits(bits: u16) -> Option<Self> {
+        if bits & !Self::ALL.0 == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, encoding: WireColumnEncoding) -> bool {
+        let bit = match encoding {
+            WireColumnEncoding::ForBitPack => Self::FOR_BITPACK.0,
+            WireColumnEncoding::DeltaBitPack => Self::DELTA_BITPACK.0,
+            WireColumnEncoding::PforFastLanes1024 => Self::PFOR_FASTLANES_1024.0,
+            WireColumnEncoding::Lz4 => Self::LZ4.0,
+        };
+        self.0 & bit != 0
+    }
+
+    pub const fn insert(self, encoding: WireColumnEncoding) -> Self {
+        let bit = match encoding {
+            WireColumnEncoding::ForBitPack => Self::FOR_BITPACK.0,
+            WireColumnEncoding::DeltaBitPack => Self::DELTA_BITPACK.0,
+            WireColumnEncoding::PforFastLanes1024 => Self::PFOR_FASTLANES_1024.0,
+            WireColumnEncoding::Lz4 => Self::LZ4.0,
+        };
+        Self(self.0 | bit)
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// Pluggable per-column codec for exchange [`crate::GooseFrame`] payloads.
+///
+/// The trait lives in `goose-vector` so the frame layer can encode and decode columns
 /// without depending on storage crate implementations. The implementation is injected from
 /// `goose-io` and shared with the `.goose` storage page codecs.
 pub trait WireColumnCodec: Send + Sync {
-    /// Selects an encoding for `column`, or `None` to keep the flat representation.
-    fn choose(&self, data_type: &DataType, column: &FlatVector) -> Option<WireColumnEncoding>;
+    /// Selects an allowed encoding for `column`, or `None` to keep the flat representation.
+    fn choose(
+        &self,
+        data_type: &DataType,
+        column: &FlatVector,
+        allowed: WireColumnEncodingSet,
+    ) -> Option<WireColumnEncoding>;
 
     /// Writes the encoding body for `column` into `out`. The body excludes any null header;
     /// nulls are carried by the frame metadata. Returns an error when `encoding` does not apply
@@ -1371,6 +1437,18 @@ pub trait WireColumnCodec: Send + Sync {
         column: &FlatVector,
         out: &mut Vec<u8>,
     ) -> exn::Result<(), VectorError>;
+
+    /// Upper bound on memory needed to decode `body` back into a vector with the supplied
+    /// validity bitmap. Called before allocation so the frame can enforce chunk decode hints
+    /// and frame limits for variable-width encodings.
+    fn decoded_column_bytes(
+        &self,
+        encoding: WireColumnEncoding,
+        data_type: &DataType,
+        body: &[u8],
+        num_rows: usize,
+        nulls: Option<&Bitmap>,
+    ) -> exn::Result<usize, VectorError>;
 
     /// Decodes `body` into a vector with `num_rows` rows and the supplied validity bitmap.
     fn decode(

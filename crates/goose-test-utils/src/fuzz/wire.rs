@@ -157,9 +157,10 @@ fn build_corpus() -> Vec<Vec<u8>> {
         encode_row_vector_chunk_with_options(
             std::slice::from_ref(&batch),
             ChunkEncodeOptions {
-                column_encoding: true,
+                allowed_encodings: goose_vector::WireColumnEncodingSet::ALL,
                 forced_encoding,
                 block_compress,
+                skip_chunk_lz4_when_covered: false,
             },
         )
     };
@@ -187,6 +188,8 @@ fn build_corpus() -> Vec<Vec<u8>> {
             CHUNK,
             column_encoded(Some(WireColumnEncoding::PforFastLanes1024), false),
         ),
+        framed(CHUNK, column_encoded(Some(WireColumnEncoding::Lz4), false)),
+        framed(CHUNK, column_encoded(Some(WireColumnEncoding::Lz4), true)),
         framed(
             CHUNK,
             column_encoded(Some(WireColumnEncoding::ForBitPack), true),

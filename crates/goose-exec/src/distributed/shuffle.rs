@@ -617,14 +617,15 @@ impl StreamingShuffle<'_> {
     }
 
     pub(super) fn chunk_encode_options(&self, bucket: usize) -> ChunkEncodeOptions {
-        let (column_encoding, forced_encoding) = self
+        let (allowed_encodings, forced_encoding) = self
             .exchange
             .shuffle_column_encoding
             .chunk_options(self.should_compress_bucket(bucket));
         ChunkEncodeOptions {
-            column_encoding,
+            allowed_encodings,
             forced_encoding,
             block_compress: false,
+            skip_chunk_lz4_when_covered: !allowed_encodings.is_empty(),
         }
     }
 

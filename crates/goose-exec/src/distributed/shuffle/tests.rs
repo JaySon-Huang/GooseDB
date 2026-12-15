@@ -918,16 +918,29 @@ fn broadcast_preserves_local_arcs_and_sends_one_shared_chunk_per_remote() {
 #[test]
 fn column_encoding_follows_wire_gate_and_records_metrics() {
     use goose_vector::COLUMN_ENCODED_CHUNK_FLAG;
+    use goose_vector::COMPRESSED_CHUNK_FLAG;
 
     goose_io::ensure_wire_codecs();
-    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
     let n = 4_096usize;
     let ks: Vec<_> = (0..n as i64).map(ScalarValue::Int64).collect();
+    let ss: Vec<_> = (0..n)
+        .map(|i| {
+            ScalarValue::Utf8(format!(
+                "compressible_group_{:02}_aaaaaaaaaaaaaaaaaaaa",
+                i % 5
+            ))
+        })
+        .collect();
     let batch = RowVector::new(
         schema,
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
-        )],
+        vec![
+            Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
+            Arc::new(Vector::from_scalars(&DataType::Utf8, &ss).unwrap()),
+        ],
     )
     .unwrap();
 
@@ -1006,62 +1019,73 @@ fn column_encoding_follows_wire_gate_and_records_metrics() {
     for (wire, column, slow, expect_column, expect_compress) in [
         (
             crate::ShuffleWireCompression::Always,
-            crate::ShuffleColumnEncoding::Auto,
+            crate::ShuffleColumnEncoding::AUTO,
             false,
             true,
             false,
         ),
         (
             crate::ShuffleWireCompression::Always,
-            crate::ShuffleColumnEncoding::Off,
+            crate::ShuffleColumnEncoding::OFF,
             false,
             false,
-            false,
+            true,
         ),
         (
             crate::ShuffleWireCompression::Never,
-            crate::ShuffleColumnEncoding::ForceForBitPack,
+            crate::ShuffleColumnEncoding::from_bits(
+                goose_vector::WireColumnEncodingSet::FOR_BITPACK.bits(),
+            )
+            .unwrap(),
             false,
             false,
             false,
         ),
         (
             crate::ShuffleWireCompression::Auto,
-            crate::ShuffleColumnEncoding::Auto,
+            crate::ShuffleColumnEncoding::AUTO,
             false,
             false,
             false,
         ),
         (
             crate::ShuffleWireCompression::Auto,
-            crate::ShuffleColumnEncoding::Auto,
+            crate::ShuffleColumnEncoding::AUTO,
             true,
             true,
             false,
         ),
         (
             crate::ShuffleWireCompression::Always,
-            crate::ShuffleColumnEncoding::ForceForBitPack,
+            crate::ShuffleColumnEncoding::from_bits(
+                goose_vector::WireColumnEncodingSet::FOR_BITPACK.bits(),
+            )
+            .unwrap(),
             false,
             true,
-            false,
+            true,
         ),
         (
             crate::ShuffleWireCompression::Always,
-            crate::ShuffleColumnEncoding::ForceDeltaBitPack,
+            crate::ShuffleColumnEncoding::from_bits(
+                goose_vector::WireColumnEncodingSet::DELTA_BITPACK.bits(),
+            )
+            .unwrap(),
             false,
             true,
-            false,
+            true,
         ),
         (
             crate::ShuffleWireCompression::Always,
-            crate::ShuffleColumnEncoding::ForcePforFastLanes1024,
+            crate::ShuffleColumnEncoding::from_bits(
+                goose_vector::WireColumnEncodingSet::PFOR_FASTLANES_1024.bits(),
+            )
+            .unwrap(),
             false,
             true,
-            false,
+            true,
         ),
     ] {
-        let _ = expect_compress;
         let (frames, profile) = run(wire, column, slow);
         assert!(!frames.is_empty());
         assert_eq!(decoded_rows(&frames), n, "{wire:?} {column:?}");
@@ -1069,6 +1093,11 @@ fn column_encoding_follows_wire_gate_and_records_metrics() {
             assert_eq!(
                 header & COLUMN_ENCODED_CHUNK_FLAG != 0,
                 expect_column,
+                "{wire:?} {column:?} slow={slow}"
+            );
+            assert_eq!(
+                header & COMPRESSED_CHUNK_FLAG != 0,
+                expect_compress,
                 "{wire:?} {column:?} slow={slow}"
             );
         }
@@ -1082,6 +1111,14 @@ fn column_encoding_follows_wire_gate_and_records_metrics() {
         } else {
             assert_eq!(encoded_columns, 0, "{wire:?} {column:?}");
         }
+        let has_chunk_compress_cpu = profile
+            .edges
+            .values()
+            .any(|c| c.contains_key(&crate::metrics::shuffle::ShuffleMetric::CompressCpuNs));
+        assert_eq!(
+            has_chunk_compress_cpu, expect_compress,
+            "{wire:?} {column:?} slow={slow}"
+        );
     }
 }
 

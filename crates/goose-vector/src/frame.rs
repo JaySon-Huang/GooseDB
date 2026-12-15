@@ -66,14 +66,21 @@ const COL_ENC_DICTIONARY: u8 = 3;
 const COL_ENC_FOR_BITPACK: u8 = 4;
 const COL_ENC_DELTA_BITPACK: u8 = 5;
 const COL_ENC_PFOR_FASTLANES_1024: u8 = 6;
+const COL_ENC_LZ4: u8 = 7;
 
 /// Options controlling optional column encodings inside a `GooseFrame`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameEncodeOptions {
-    /// Attempt per-column integer encoding on flat integer columns.
-    pub column_encoding: bool,
+    /// Encodings the codec may select per column.
+    pub allowed_encodings: crate::source::WireColumnEncodingSet,
     /// Test/benchmark override that forces a specific encoding instead of selecting one.
     pub forced_encoding: Option<WireColumnEncoding>,
+}
+
+impl FrameEncodeOptions {
+    pub const fn column_encoding_enabled(&self) -> bool {
+        !self.allowed_encodings.is_empty() || self.forced_encoding.is_some()
+    }
 }
 
 /// Accounting produced while encoding one frame.
@@ -88,6 +95,9 @@ pub struct FrameEncodeStats {
     /// Upper bound on memory used to decode column-encoded columns back into owned vectors,
     /// including transient codec scratch. Drives chunk-level decode reservations.
     pub decoded_column_bytes: usize,
+    /// Number of material columns emitted without a column encoding. Zero means every
+    /// non-trivial column is covered by the column-encoding layer.
+    pub uncovered_material_columns: usize,
     /// Thread CPU nanoseconds spent selecting/encoding column bodies, when the CPU clock is
     /// available for at least one encoded column.
     pub column_encode_cpu_ns: Option<u64>,
@@ -435,6 +445,44 @@ fn encode_nulls_meta(meta: &mut Vec<u8>, body: &mut BodyBuilder, nulls: Option<&
     }
 }
 
+/// Serialized FLAT body bytes for a flat string column: one 8-byte slice per row plus valid
+/// payload bytes. Used for real-size threshold checks and column metrics.
+fn flat_string_body_bytes(flat: &FlatVector) -> usize {
+    match flat {
+        FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+        } => {
+            let payload: usize = views
+                .as_slice()
+                .iter()
+                .enumerate()
+                .filter(|(row, _)| nulls.as_ref().is_none_or(|b| b.is_set(*row)))
+                .map(|(_, v)| v.as_bytes(buffers).len())
+                .sum();
+            views.len().saturating_mul(8).saturating_add(payload)
+        }
+        FlatVector::Binary {
+            views,
+            buffers,
+            nulls,
+        } => {
+            let payload: usize = views
+                .as_slice()
+                .iter()
+                .enumerate()
+                .filter(|(row, _)| nulls.as_ref().is_none_or(|b| b.is_set(*row)))
+                .map(|(_, v)| v.0.as_bytes(buffers).len())
+                .sum();
+            views.len().saturating_mul(8).saturating_add(payload)
+        }
+        _ => flat
+            .len()
+            .saturating_mul(flat.data_type().nominal_byte_width()),
+    }
+}
+
 /// Attempts to encode `flat` with an exchange column encoding. On success appends the tag,
 /// null metadata, and body descriptor to `meta`/`body` and accumulates decode accounting.
 fn try_encode_wire_column(
@@ -445,7 +493,7 @@ fn try_encode_wire_column(
     options: FrameEncodeOptions,
     stats: &mut FrameEncodeStats,
 ) -> bool {
-    if !options.column_encoding {
+    if !options.column_encoding_enabled() {
         return false;
     }
     let rows = flat.len();
@@ -458,7 +506,7 @@ fn try_encode_wire_column(
     let cpu_start = goose_ir::GlobalContext::current().thread_cpu_time_ns();
     let Some(encoding) = options
         .forced_encoding
-        .or_else(|| codec.choose(data_type, flat))
+        .or_else(|| codec.choose(data_type, flat, options.allowed_encodings))
     else {
         return false;
     };
@@ -469,33 +517,37 @@ fn try_encode_wire_column(
     {
         return false;
     }
-    let flat_bytes = rows.saturating_mul(data_type.nominal_byte_width());
-    if options.forced_encoding.is_none()
-        && encoded.len().saturating_mul(8) > flat_bytes.saturating_mul(7)
-    {
-        return false;
+    let is_lz4_string = encoding == WireColumnEncoding::Lz4;
+    let flat_bytes = if is_lz4_string {
+        flat_string_body_bytes(flat)
+    } else {
+        rows.saturating_mul(data_type.nominal_byte_width())
+    };
+    if options.forced_encoding.is_none() {
+        if is_lz4_string {
+            if flat_bytes == 0 || encoded.len() >= flat_bytes {
+                return false;
+            }
+        } else if encoded.len().saturating_mul(8) > flat_bytes.saturating_mul(7) {
+            return false;
+        }
     }
     if encoded.len() > MAX_FRAME_LOGICAL_BYTES {
         return false;
     }
+    let decoded =
+        match codec.decoded_column_bytes(encoding, data_type, &encoded, rows, flat.nulls()) {
+            Ok(decoded) if decoded <= MAX_FRAME_LOGICAL_BYTES => decoded,
+            _ => return false,
+        };
     write_u8(meta, encoding.tag());
     encode_nulls_meta(meta, body, flat.nulls());
     let desc = body.push_bytes(&encoded);
     write_buf_desc(meta, desc);
-    let null_bytes = if flat.nulls().is_some() {
-        rows.div_ceil(64).saturating_mul(8)
-    } else {
-        0
-    };
-    let decoded = flat_bytes.saturating_add(null_bytes);
-    let scratch = rows.saturating_mul(16);
     stats.encoded_columns = stats.encoded_columns.saturating_add(1);
     stats.column_raw_bytes = stats.column_raw_bytes.saturating_add(flat_bytes);
     stats.column_encoded_bytes = stats.column_encoded_bytes.saturating_add(encoded.len());
-    stats.decoded_column_bytes = stats
-        .decoded_column_bytes
-        .saturating_add(decoded)
-        .saturating_add(scratch);
+    stats.decoded_column_bytes = stats.decoded_column_bytes.saturating_add(decoded);
     if let Some(start) = cpu_start
         && let Some(elapsed) = goose_ir::GlobalContext::current()
             .thread_cpu_time_ns()
@@ -861,7 +913,7 @@ impl<'a> BodyMount<'a> {
 /// Encodes a dictionary column as `COL_ENC_DICTIONARY` directly when already compact,
 /// compacts referenced `Utf8`/`Binary` entries from a larger or sparse parent dictionary into
 /// a dense per-batch dictionary when doing so saves wire bytes, or falls back to `COL_ENC_FLAT`.
-fn encode_dictionary_or_flat(
+fn encode_dictionary_candidate(
     meta: &mut Vec<u8>,
     body: &mut BodyBuilder,
     col: &Vector,
@@ -1049,6 +1101,64 @@ fn encode_dictionary_or_flat(
     write_dict_direct(meta, body, &compact_values, &remapped, d.nulls.as_ref())
 }
 
+/// Encodes a dictionary column, optionally competing its existing dictionary representation
+/// against an LZ4-compressed flattened string representation. If the existing dictionary/FLAT
+/// candidate survives, the column is marked uncovered for chunk-level compression fallback.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "frame encoding bytes plus dictionary context and stats are threaded explicitly"
+)]
+fn encode_dictionary_or_flat(
+    meta: &mut Vec<u8>,
+    body: &mut BodyBuilder,
+    col: &Vector,
+    d: &DictionaryVector,
+    data_type: &DataType,
+    num_rows: usize,
+    options: FrameEncodeOptions,
+    stats: &mut FrameEncodeStats,
+) -> exn::Result<(), VectorError> {
+    let lz4_allowed = matches!(data_type, DataType::Utf8 | DataType::Binary)
+        && options.allowed_encodings.contains(WireColumnEncoding::Lz4);
+    if !lz4_allowed {
+        stats.uncovered_material_columns = stats.uncovered_material_columns.saturating_add(1);
+        return encode_dictionary_candidate(meta, body, col, d, data_type, num_rows);
+    }
+
+    let meta_start = meta.len();
+    let body_start = body.bytes.len();
+    let stats_start = *stats;
+
+    // Try the LZ4-flat candidate first so accepted strings pay one flatten/encode.
+    let flat = col.try_to_flat_shared()?;
+    let lz4_ok = try_encode_wire_column(meta, body, &flat, data_type, options, stats);
+    if lz4_ok {
+        let lz4_len =
+            meta.len().saturating_sub(meta_start) + body.bytes.len().saturating_sub(body_start);
+        let mut dict_meta = Vec::new();
+        let mut dict_body = BodyBuilder::default();
+        encode_dictionary_candidate(&mut dict_meta, &mut dict_body, col, d, data_type, num_rows)?;
+        let dict_len = dict_meta.len().saturating_add(dict_body.bytes.len());
+        if dict_len < lz4_len {
+            // Existing dictionary/flat representation is smaller; re-emit it into the real frame.
+            meta.truncate(meta_start);
+            body.bytes.truncate(body_start);
+            *stats = stats_start;
+            encode_dictionary_candidate(meta, body, col, d, data_type, num_rows)?;
+            stats.uncovered_material_columns = stats.uncovered_material_columns.saturating_add(1);
+        }
+        return Ok(());
+    }
+
+    // LZ4 did not shrink the column; fall back to the existing dictionary/flat candidate.
+    meta.truncate(meta_start);
+    body.bytes.truncate(body_start);
+    *stats = stats_start;
+    encode_dictionary_candidate(meta, body, col, d, data_type, num_rows)?;
+    stats.uncovered_material_columns = stats.uncovered_material_columns.saturating_add(1);
+    Ok(())
+}
+
 /// Zero-copy 64-byte-aligned columnar frame encoder/decoder.
 pub struct GooseFrame;
 
@@ -1067,7 +1177,7 @@ impl GooseFrame {
         // Gathered values, packed variable-width columns, a growing body and
         // the destination frame can all coexist until the encoder returns.
         let base = Self::encoded_size_bound(batch).saturating_mul(5);
-        if !options.column_encoding {
+        if !options.column_encoding_enabled() {
             return base;
         }
         let rows = batch.active_rows();
@@ -1180,6 +1290,8 @@ impl GooseFrame {
                         d,
                         &field.data_type,
                         batch.num_rows,
+                        options,
+                        &mut stats,
                     )?;
                 }
                 _ => {
@@ -1194,6 +1306,8 @@ impl GooseFrame {
                     ) {
                         write_u8(&mut meta, COL_ENC_FLAT);
                         encode_flat_meta_and_body(&mut meta, &mut body, &flat)?;
+                        stats.uncovered_material_columns =
+                            stats.uncovered_material_columns.saturating_add(1);
                     }
                 }
             }
@@ -1428,30 +1542,16 @@ impl GooseFrame {
                         })
                     }
                 }
-                COL_ENC_FOR_BITPACK | COL_ENC_DELTA_BITPACK | COL_ENC_PFOR_FASTLANES_1024 => {
+                COL_ENC_FOR_BITPACK
+                | COL_ENC_DELTA_BITPACK
+                | COL_ENC_PFOR_FASTLANES_1024
+                | COL_ENC_LZ4 => {
                     let encoding = WireColumnEncoding::from_tag(enc).ok_or_else(|| {
                         VectorError::data_corruption(format!(
                             "Unknown column encoding {enc} in GooseFrame"
                         ))
                     })?;
                     let nulls = mount.mount_optional_nulls(meta, &mut mpos, num_rows)?;
-                    if let Some(budget) = column_decoded_budget.as_deref_mut() {
-                        let null_bytes = if nulls.is_some() {
-                            num_rows.div_ceil(64).saturating_mul(8)
-                        } else {
-                            0
-                        };
-                        let needed = dt
-                            .nominal_byte_width()
-                            .saturating_mul(num_rows)
-                            .saturating_add(null_bytes)
-                            .saturating_add(num_rows.saturating_mul(16));
-                        *budget = budget.checked_sub(needed).ok_or_else(|| {
-                            VectorError::data_corruption(
-                                "Chunk column-decoded bytes exceed header hint",
-                            )
-                        })?;
-                    }
                     let body_desc = read_buf_desc(meta, &mut mpos)?;
                     let (abs, len) = mount.claim_region(body_desc, None)?;
                     let body_bytes = &mount.slab.as_slice()[abs..abs + len];
@@ -1460,6 +1560,28 @@ impl GooseFrame {
                             "Encoded GooseFrame column received without WireColumnCodec installed",
                         )
                     })?;
+                    let needed = codec.decoded_column_bytes(
+                        encoding,
+                        dt,
+                        body_bytes,
+                        num_rows,
+                        nulls.as_ref(),
+                    )?;
+                    if needed > MAX_FRAME_LOGICAL_BYTES {
+                        exn::bail!(VectorError::data_corruption(
+                            "Encoded GooseFrame column exceeds logical byte limit"
+                        ));
+                    }
+                    if encoding == WireColumnEncoding::Lz4 {
+                        mount.charge_logical_bytes(needed, 1)?;
+                    }
+                    if let Some(budget) = column_decoded_budget.as_deref_mut() {
+                        *budget = budget.checked_sub(needed).ok_or_else(|| {
+                            VectorError::data_corruption(
+                                "Chunk column-decoded bytes exceed header hint",
+                            )
+                        })?;
+                    }
                     let cpu_start = goose_ir::GlobalContext::current().thread_cpu_time_ns();
                     let col = codec.decode(encoding, dt, body_bytes, num_rows, nulls)?;
                     if let Some(start) = cpu_start
