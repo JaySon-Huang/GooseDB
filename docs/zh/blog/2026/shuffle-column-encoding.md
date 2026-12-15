@@ -67,6 +67,44 @@ GooseDB 的 exchange 使用列式的 `GooseFrame` 格式传输数据。与把一
 
 当然，这些编码都高度依赖数据形态：值域越小、相邻差值越集中、离群值越少，FOR/Delta/PFOR 的效果越好；对高熵、范围打满 64 bit 的数据，它们可能完全没有收益。所以实现里不能无条件套编码，必须做候选选择和失败回退。
 
+### 字符串列：DictBitPack 与 FSST 的预研
+
+整数编码之后，TPC-H 里剩下的主要可压缩数据是字符串。为了判断这类编码是否值得带入 exchange，我们先用同一套单核方法测了存储里已有的 `DictBitPack` 和 `FSST`（它们还没有接入 exchange，这里测的是现有存储实现本身）。
+
+数据取 TPC-H SF100 每张大表前 100 万行，共 25 个字符串列，plain body 合计约 607 MB；按 32,768 行 chunk 编码，release 构建、单线程，3 次取最快。raw 是 plain UTF8 列的完整序列化 body（长度 bitpack + payload），压缩率包含字典 sidecar / FSST symbol table；等效吞吐仍是 `raw_bytes / (encode + decode)`。其中 `DictBitPack` 只在满足存储字典条件（字典项 ≤ 65,536 且不超过行数一半）的列上测试，计入建字典、sidecar 和 codes 编解码；`FSST` 计入每 chunk 采样训练 symbol table 以及表序列化/反序列化。
+
+| 范围 | 编码 | 压缩率 | 单核等效吞吐 |
+| --- | --- | ---: | ---: |
+| 全部 25 个字符串列 | LZ4 | 2.24× | 0.37 GB/s |
+| 全部 25 个字符串列 | FSST（含训练/表） | 2.89× | 0.10 GB/s |
+| 全部 25 个字符串列 | FSST（仅 body） | 2.90× | 0.12 GB/s |
+| 11 个可建字典列 | LZ4 | 3.18× | 0.47 GB/s |
+| 11 个可建字典列 | FSST（含训练/表） | 5.20× | 0.12 GB/s |
+| 11 个可建字典列 | **DictBitPack** | **18.23×** | **0.25 GB/s** |
+
+几个代表列的结果（压缩率 / 单核等效吞吐）：
+
+| 列 | 数据形态 | LZ4 | FSST | DictBitPack |
+| --- | --- | ---: | ---: | ---: |
+| `lineitem.l_shipinstruct` | 4 种长字符串 | 4.79× / 0.59 | 5.55× / 0.19 | **49.55× / 0.35** |
+| `part.p_type` | 150 种 | 2.83× / 0.43 | 6.45× / 0.20 | **18.93× / 0.56** |
+| `part.p_mfgr` | 5 种 | 5.47× / 0.67 | 6.99× / 0.19 | **37.04× / 0.43** |
+| `orders.o_orderpriority` | 5 种 | 2.99× / 0.43 | 6.71× / 0.18 | **23.61× / 0.25** |
+| `lineitem.l_linestatus` | 2 种、1 字节 | 2.46× / 0.26 | 1.00× / 0.02 | **7.97× / 0.04** |
+| `customer.c_comment` | 高基数文本 | 2.63× / 0.34 | **3.42× / 0.13** | - |
+| `orders.o_comment` | 高基数文本 | 2.52× / 0.32 | **3.26× / 0.12** | - |
+| `part.p_name` | 高基数文本 | 2.17× / 0.32 | **3.34× / 0.13** | - |
+| `customer.c_name` | 连续编号名字 | **4.30× / 0.53** | 3.82× / 0.03 | - |
+| `customer.c_address` | 近随机字母数字 | 1.00× / 4.66 | 1.04× / 0.08 | - |
+
+三个结论很明确：
+
+- **低基数字符串应该优先用 `DictBitPack`**。典型压缩率达到 10–50×，明显超过 LZ4 和 FSST；但对 `l_linestatus` 这种 1 字节枚举，建字典的固定开销使等效吞吐只有约 0.04 GB/s（FSST 在这类单字符枚举上也完全无收益，压缩率 1.00×）。这说明字符串编码必须按列形态选择，不能统一套 FSST。
+- **FSST 在高基数文本上能比 LZ4 多省约 20%–35% 字节**，如 `c_comment` 3.42× vs 2.63×、`o_comment` 3.26× vs 2.52×；但在连续编号的 `c_name/s_name` 上反而低于 LZ4（3.82× vs 4.30×），随机地址 `c_address` 两者都几乎压不动（LZ4 的 4.66 GB/s 来自不可压缩数据的 literal fast path，不能视为有效压缩吞吐）。
+- **当前字符串编码的 CPU 成本明显高于 LZ4，压缩率优势并不能直接换算成等效吞吐优势**。FSST 总体只有 0.10–0.12 GB/s，比 LZ4 的 0.37 GB/s 慢约 3 倍；主要慢在 encode（例如 `c_name` 100 万行 encode 约 566 ms，decode 仅约 25 ms），前缀高度重复的名字上尤其明显，后续接入 exchange 前需要先 profile 并优化 encoder。DictBitPack 总体约 0.25 GB/s，也低于 LZ4 的 0.47 GB/s，瓶颈在建字典和 sidecar/物化开销。
+
+按上一篇的盈亏线 `R_codec × (1 − 1/r)` 粗算，全部字符串列上 LZ4 的 break-even 约 **205 MB/s/core**，FSST 只有约 **65 MB/s/core**（仅 body 约 79）；在可建字典列上 LZ4 约 **322 MB/s/core**，FSST 约 **97 MB/s/core**，DictBitPack 约 **236 MB/s/core**。和整数编码“吞吐高于 LZ4、把盈亏线上移”不同，当前字符串编码是“压缩率更高、但吞吐更低”，只适合极低带宽链路或优先追求 wire bytes 的场景；要在 exchange 里用它们替代 LZ4，还需要先优化字典构建与 FSST 编码。
+
 ## 在 GooseFrame 里加入整数列编码
 
 这次我们在 exchange 的列格式里增加了三种列编码标签：
@@ -168,7 +206,7 @@ FROM (
 
 1. **只测了 3 条 query**。目前只覆盖 `exchange_int`、`q09`、`q18`，还没有跑 TPC-H SF100 的其他 query，也没有跑 TPC-DS SF100。全量 121 条 query 的收益分布、计划差异和压缩率变化需要用同一套方法补齐。
 2. **还没有 AWS S3 + 跨 AZ / 限速链路的真实数据**。本次是两台本机所在网络的机器 + rustfs，链路 50 Gb/s、RTT 0.08 ms；还需要在真实 AWS S3、跨 AZ、带宽受限或 object-store shuffle 场景下验证。尤其是 object-store shuffle 模式下，请求延迟和范围读取的行为与 direct-TCP 完全不同。
-3. **还缺少 Float/Double/Varchar 的类型验证**。GooseDB 存储格式里已经有 ALP/ALPFloat、字典/FSST 等针对浮点和字符串的编码，但它们能否在 exchange 里获得类似收益，需要单独设计 codec、选择逻辑和 benchmark。整数列的结论不能直接推广到浮点和字符串。
+3. **Float/Double 仍未验证，字符串刚完成存储层微基准**。上面的字符串测试只覆盖了存储已有 codec 的压缩率和 CPU，还没有设计 exchange 的 wire codec、字典/符号表 sidecar 格式与选择逻辑；而且当前 `DictBitPack`/FSST 的等效吞吐仍低于 LZ4，需要先优化再判断是否适合替代通用压缩。浮点列方面，存储里已有 ALP/ALPFloat，但仍需补 microbenchmark 和 exchange 接入验证。整数列的结论不能直接推广到浮点和字符串。
 4. **优化 Auto 选择和自适应 gate**。包括降低候选评估 CPU、评估在已经完全列编码的 chunk 上跳过 LZ4 的收益，以及排查本次自适应模式在高速链路 + rustfs 扫描压力下判定波动的原因。其中一个值得探索的方向是：能否让 `GooseFrame` 格式或上游内存数据结构提前携带（或复用已有的计算）列级统计信息，比如值域 `min/max`、相邻差值范围、离群值比例、长游程等。拿到这些信息后，`auto` 可以跳过明显不合适的候选——例如值域位宽已经接近打满 64 bit 时直接跳过 FOR/PFOR——或对近似单调、差分范围很小的列优先尝试 DeltaBitPack，只在必要时再做局部采样验证；同样，per-peer 自适应 gate 也可以利用列级统计更早地估计编码收益，而不必等到实际编码后才看到结果。
 
 ## 结语
