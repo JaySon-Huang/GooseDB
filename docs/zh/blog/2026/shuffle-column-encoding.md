@@ -5,9 +5,9 @@ order: 11
 author: [goosedb-team]
 hideAuthor: true
 editorial: true
-readingTime: "12 分钟阅读"
+readingTime: "14 分钟阅读"
 tags: [distributed, performance, benchmarks, engineering]
-summary: "上一篇算出 LZ4 的盈亏线在约 279 MB/s/核；这一篇沿着同一个思路再往前一步：GooseDB 的 shuffle 本身是列式 GooseFrame，整数列可以不用交给通用字节压缩，而改用 ForBitPack / DeltaBitPack / PforFastLanes1024 直接编码。两机 + rustfs 的 TPC-H SF100 实测中，列编码在 LZ4 基础上把远端 wire bytes 再降 35%–49%，但也暴露出 Auto 选择 CPU、高速链路 wall time 收益有限等新问题。"
+summary: "上一篇算出 LZ4 的盈亏线在约 279 MB/s/核；这一篇沿着同一个思路再往前一步：GooseDB 的 shuffle 本身是列式 GooseFrame，整数列改用 ForBitPack / DeltaBitPack / PforFastLanes1024，字符串列使用列级 LZ4，并在所有实质列都被列编码覆盖时跳过整块 LZ4。两机 + rustfs 的 TPC-H SF100 实测中，列编码在 LZ4 基础上把远端 wire bytes 再降 35%–49%，同时大幅削减整 chunk 压缩 CPU，但也暴露出 Auto 选择 CPU、高速链路 wall time 收益有限等新问题。"
 outline: [2, 3]
 aside: true
 sidebar: false
@@ -28,7 +28,7 @@ prev:
 
 那么问题来了：**既然 GooseDB 的 shuffle 数据本身是列式格式，能不能不只依赖通用 LZ4，而是利用列类型和值域结构，用更适合列数据的编码来扩大压缩收益区间？**
 
-这篇是我们在整数列上的第一次尝试。
+这篇是我们对列编码的第一次系统性尝试：先从整数列开始，随后补上字符串列 LZ4 和 chunk 级压缩跳过。
 
 ## 为什么列式 Shuffle 值得“按类型压缩”
 
@@ -105,27 +105,29 @@ GooseDB 的 exchange 使用列式的 `GooseFrame` 格式传输数据。与把一
 
 按上一篇的盈亏线 `R_codec × (1 − 1/r)` 粗算，全部字符串列上 LZ4 的 break-even 约 **205 MB/s/core**，FSST 只有约 **65 MB/s/core**（仅 body 约 79）；在可建字典列上 LZ4 约 **322 MB/s/core**，FSST 约 **97 MB/s/core**，DictBitPack 约 **236 MB/s/core**。和整数编码“吞吐高于 LZ4、把盈亏线上移”不同，当前字符串编码是“压缩率更高、但吞吐更低”，只适合极低带宽链路或优先追求 wire bytes 的场景；要在 exchange 里用它们替代 LZ4，还需要先优化字典构建与 FSST 编码。
 
-## 在 GooseFrame 里加入整数列编码
+这也是为什么 exchange 第一版先把 **LZ4 本身**接入为字符串列编码：它在 TPC-H 字符串上吞吐最高、已有实现和验证路径，而 DictBitPack / FSST 先作为后续优化候选。
 
-这次我们在 exchange 的列格式里增加了三种列编码标签：
+## 在 GooseFrame 里加入整数与字符串列编码
 
-| Tag | 编码 |
-| ---: | --- |
-| 4 | `ForBitPack` |
-| 5 | `DeltaBitPack` |
-| 6 | `PforFastLanes1024` |
+这次我们在 exchange 的列格式里增加了四种列编码标签：
 
-编码逻辑复用了存储页已有的整数 body 实现，而不是在 exchange 里再抄一份。`goose-vector` 通过 `WireColumnCodec` trait 注入 codec，`goose-format` 提供统一的选择、编码和解码门面，`goose-io` 负责安装实现，保持 crate 之间原有的依赖边界。
+| Tag | 编码 | 适用列 |
+| ---: | --- | --- |
+| 4 | `ForBitPack` | 整数 / 日期 / 收窄到 `i64` 的 Decimal / `UInt64` |
+| 5 | `DeltaBitPack` | 有符号整数类 |
+| 6 | `PforFastLanes1024` | 大 batch 的有符号整数类 |
+| 7 | `Lz4` | `Utf8` / `Binary` 字符串列 |
 
-选择策略上，我们的原则是“能省才用”：
+编码逻辑复用了存储层的现有实现，而不是在 exchange 里再抄一份。`goose-vector` 通过 `WireColumnCodec` trait 注入 codec，`goose-format` 提供统一的选择、编码和解码门面，`goose-io` 负责安装实现，保持 crate 之间原有的依赖边界。
 
-- 只考虑 `Flat` 整数列，`Constant`、`Dictionary` 以及 NULL 列保持原有编码；
-- 支持 `Int8/16/32/64`、`UInt8/16/32`、`Date32`、`TimestampMicros`、可收窄到 `i64` 的 `Decimal128`，以及 `UInt64` 的 FOR；
-- 对列采样最多三个 4,096 行的区间，按编码后的 body 大小选择候选；
-- 最终整列编码后必须至少缩小 12.5% 才采用，否则回退 `FLAT`；
-- 编码、类型转换失败或时间戳转纳秒溢出时也回退 `FLAT`，不影响查询正确性。
+选择策略上，我们的原则仍是“能省才用”：
 
-为了让接收端在解压前就能预留内存，chunk 头增加了一个 `COLUMN_ENCODED_CHUNK_FLAG` 和 8 字节的 `decoded_column_bytes` 提示；接收端会按这个提示做解码预算校验，解码前拒绝超过预算或被篡改的 hint。协议布局版本也同步升级，避免新旧 worker 混跑。
+- 整数列编码支持 `Int8/16/32/64`、`UInt8/16/32`、`Date32`、`TimestampMicros`、可收窄到 `i64` 的 `Decimal128`，以及 `UInt64` 的 FOR；对列采样最多三个 4,096 行的区间，按编码后的 body 大小选择候选，最终整列编码后必须至少缩小 12.5% 才采用，否则回退 `FLAT`；
+- 字符串列支持 `Flat` 和 `Dictionary` 形式的 `Utf8` / `Binary`：`Flat` 直接尝试列级 LZ4；`Dictionary` 列会同时评估原字典表示与 flatten 后的 LZ4 候选，取 wire 更小者。若保留字典表示，则该列不视为已覆盖，让整 chunk LZ4 fallback 保住压缩率；若 LZ4 获胜，解码为 Flat，值完全一致；
+- 字符串 LZ4 复用存储的 plain string body（长度 bitpack + payload），外层 body 为 `[uncompressed_len: u32][lz4 block]`；只有压缩后严格小于真实 FLAT 序列化大小才采用，否则回退 `FLAT`；
+- 编码、类型转换失败或时间戳转纳秒溢出时回退 `FLAT`，不影响查询正确性；字符串解码会校验声明的解压长度、实际解压长度、UTF-8 以及 chunk/帧的 `decoded_column_bytes` 预算，在分配前拒绝畸形或超额的 body。
+
+为了让接收端在解压前就能预留内存，chunk 头保留了一个 `COLUMN_ENCODED_CHUNK_FLAG` 和 8 字节的 `decoded_column_bytes` 提示；现在该提示也会计入字符串列解压后的真实 payload、views 和 scratch，解码前拒绝超过预算或被篡改的 hint。协议布局版本也同步升级，避免新旧 worker 混跑。
 
 最后是把策略接进现有体系：
 
@@ -133,9 +135,7 @@ GooseDB 的 exchange 使用列式的 `GooseFrame` 格式传输数据。与把一
 - 复用原有 `shuffle_compression` 的链路 gate，不额外发明一套链路判断；
 - 新增 shuffle 指标：`column_encoded_columns`、`column_raw_bytes`、`column_encoded_bytes`、`column_encode_cpu_ns`、`column_decode_cpu_ns`。
 
-需要强调的是：当前实现中列编码和 chunk 级 LZ4 是叠加关系。LZ4 仍然在后面做“严格变小才采用”的检查，只是前面列编码先把常见的整数列压小了一大截。因此下面的端到端实验测量的是“在原有 LZ4 基础上增加类型感知列编码还能带来多少额外收益”，而不是列编码取代 LZ4。
-
-在这套列编码框架上，当前实现也补上了字符串列的 `Lz4` 列编码：`Flat` 和 `Dictionary` 的 `Utf8/Binary` 列会尝试列级 LZ4，按真实 FLAT 序列化大小判断是否值得采用；chunk 中所有实质性列都被列编码覆盖时，发送端跳过整 chunk LZ4，存在未覆盖列时仍保留整 chunk LZ4 fallback。`shuffle_column_encoding` 也相应改为按类型配置 allowlist。
+chunk 级策略也做了对应调整：Frame 编码时记录未覆盖的实质性列；当 chunk 中所有实质性列都被列编码覆盖（整数 codec / 字符串 LZ4，`Constant`/`Null` 无需覆盖）时，发送端跳过整块 LZ4；只要存在未覆盖列（例如 `string=none`、LZ4 收益不足回退 FLAT、字典候选保留），仍保留整 chunk LZ4 fallback。跳过压缩时不需要新增 chunk flag：未设置 `COMPRESSED_CHUNK_FLAG` 本身就是接收端可识别的未压缩状态。因此下面的实验测量的是“列编码覆盖后不再重复压整块 chunk”的端到端效果，而不是两个压缩层无条件叠加。
 
 ## 两机 + rustfs：TPC-H SF100 实测
 
@@ -171,36 +171,58 @@ FROM (
 
 ### 结果
 
-下表只列主线对照：`raw`（不压缩、不列编码）、`lz4`（只开 LZ4）、`auto`（LZ4 + 自动整数列编码）。表中 `sent` 是实际跨机发送的 wire bytes，时间取 3 次测量中位数范围。
+下表列出主线对照：`raw`（不压缩、不列编码）、`lz4`（只开 LZ4）、`int_only`（只启用三种整数列编码，`string=none`）和 `auto`（整数三种 + 字符串 LZ4，列覆盖时跳过整 chunk LZ4）。表中 `sent` 是实际跨机发送的 wire bytes，时间取 3 次测量中位数范围。
 
-| Query | Policy | 实际发送 wire bytes | 相对 raw | 列编码比例 | wall median（min–max） |
+| Query | Policy | 实际发送 wire bytes | 相对 raw | 列编码 raw → encoded | wall median（min–max） |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `exchange_int` | raw | 641.5 MB | 1.000× | — | 8.35 s（7.85–9.82） |
-| | lz4 | 228.9 MB | 0.357× | — | 8.46 s（8.12–10.19） |
-| | auto | **116.5 MB** | **0.182×** | 640.1→115.3 MB（5.55×） | 7.87 s（7.58–9.02） |
-| `q09` | raw | 2886.0 MB | 1.000× | — | 11.74 s（10.52–12.31） |
-| | lz4 | 1401.3 MB | 0.486× | — | 11.25 s（11.12–11.42） |
-| | auto | **871.0 MB** | **0.302×** | 3417.9→942.1 MB（3.63×） | 11.10 s（10.96–12.12） |
-| `q18` | raw | 1804.9 MB | 1.000× | — | 10.36 s（9.92–10.76） |
-| | lz4 | 650.3 MB | 0.360× | — | 9.96 s（9.95–10.72） |
-| | auto | **420.0 MB** | **0.233×** | 1800.1→416.2 MB（4.33×） | 10.05 s（9.80–10.52） |
+| `exchange_int` | raw | 641.5 MB | 1.000× | — | 8.86 s（8.13–9.46） |
+| | lz4 | 228.9 MB | 0.357× | — | 8.86 s（8.76–8.92） |
+| | int_only | 116.9 MB | 0.182× | 640.7→115.4 MB（5.55×） | 8.39 s（8.27–12.59） |
+| | **auto** | **116.9 MB** | **0.182×** | 641.2→115.5 MB（5.55×） | **8.18 s（7.84–10.13）** |
+| `q09` | raw | 2886.0 MB | 1.000× | — | 10.88 s（10.62–13.07） |
+| | lz4 | 1401.4 MB | 0.486× | — | 11.30 s（10.39–11.36） |
+| | int_only | 879.7 MB | 0.305× | 3450.1→952.1 MB（3.62×） | 11.03 s（11.00–12.97） |
+| | **auto** | **819.0 MB** | **0.284×** | 3974.4→1075.6 MB（3.69×） | **10.92 s（10.62–12.55）** |
+| `q18` | raw | 1804.9 MB | 1.000× | — | 9.85 s（9.57–9.92） |
+| | lz4 | 651.0 MB | 0.361× | — | 9.92 s（9.86–10.09） |
+| | int_only | 421.8 MB | 0.234× | 1800.3→416.9 MB（4.32×） | 9.82 s（9.67–10.16） |
+| | **auto** | **422.3 MB** | **0.234×** | 1800.1→417.5 MB（4.31×） | **9.77 s（9.74–10.65）** |
 
-我们也跑了三个强制单算法模式和自适应模式。强制模式下 `exchange_int` 的 `pfor` 发送约 116.4 MB，`q09` 的 `delta` 约 837.2 MB，`q18` 的 `pfor` 约 421.0 MB，基本与 `auto` 处于同一量级；但 `auto` 需要评估多个候选，列编码 CPU 明显更高。例如 `q09` 的 `auto` 编码 CPU 约 6.78 s，而强制 `for/delta/pfor` 约 1.82–2.51 s；`q18` 则是 2.94 s 对 0.86–1.19 s。
+相比于只开 LZ4，`auto` 的实际发送量在三条 query 上分别再降 **48.9%**（`exchange_int`）、**41.6%**（`q09`）、**35.1%**（`q18`）；相比完全不压缩的 raw，整体降到 0.18–0.28×，约 3.5×–5.5×。
 
-另外我们还跑了一组 `shuffle-compression=auto + shuffle-column-encoding=auto` 的自适应实验。在 50 Gb/s 本机跨节点链路 + rustfs 扫描压力下，per-peer gate 的判定在多次运行之间出现了波动：例如 `q09` 三次运行的实际发送量分别为 1.97 GB、1.83 GB 和 2.87 GB，说明部分 edge 开启了压缩和列编码、部分没有。我们把它列为后续工作，而不是这篇的确定收益。
+更有意思的是压缩 CPU 的变化。`int_only` 的纯整数 chunk 已经能跳过整块 LZ4，但 `q09` 因为还有字符串列未覆盖，仍会触发整 chunk LZ4；`auto` 把字符串也纳入列编码后，整块压缩几乎消失：
+
+| Query | Policy | chunk compress CPU | column encode CPU | column decode CPU |
+| --- | --- | ---: | ---: | ---: |
+| `exchange_int` | lz4 | 1337 ms | — | — |
+| | int_only | 5 ms | 1079 ms | 297 ms |
+| | auto | **5 ms** | 1061 ms | 259 ms |
+| `q09` | lz4 | 10650 ms | — | — |
+| | int_only | 1663 ms | 6843 ms | 1462 ms |
+| | auto | **117 ms** | 7963 ms | 2092 ms |
+| `q18` | lz4 | 3932 ms | — | — |
+| | auto | **2.6 ms** | 2981 ms | 876 ms |
+
+和上一版只做整数列编码的 `auto` 相比，`q09` 的 wire bytes 从约 871 MB 进一步降到 **819 MB**，chunk compress CPU 从约 2.2 s 降到 **0.12 s**；`q18` 从约 420 MB 变为 422 MB、`exchange_int` 约 116.9 MB，均基本持平，但 chunk compress CPU 分别从约 311 ms / 95 ms 降到 **2.6 ms / 5 ms**。换句话说，字符串 LZ4 把 `q09` 残差中的字符串也覆盖掉了；而 `q18`/`exchange_int` 的主要收益已经不在整块 LZ4，而在避免为已编码的整数列重复压整块。
+
+我们也跑了三个单候选 allowlist 模式和自适应模式。强制模式下 `q09` 的 `pfor` 发送 816.9 MB、`for` 824.3 MB、`delta` 838.3 MB，与 `auto` 的 819.0 MB 处于同一量级；`q18` 分别约 421–440 MB，`exchange_int` 约 117–124 MB。但 `auto` 需要评估多个候选，列编码 CPU 明显更高：`q09` 的 `auto` 约 7.96 s，而强制 `for/delta/pfor` 约 4.37–5.65 s；`q18` 则是 2.98 s 对 1.44–2.02 s。
+
+另外还跑了一组 `shuffle_compression=auto + shuffle_column_encoding=auto` 的自适应实验。在 50 Gb/s 跨节点链路 + rustfs 扫描压力下，per-peer gate 的判定在多次运行之间出现波动：`exchange_int` 三次发送量为 116.9 / 379.2 / 379.3 MB，`q09` 为 804.4 / 1771.2 / 1805.6 MB，`q18` 为 1110.2 / 1110.9 / 1117.8 MB，说明部分 edge 开启了列编码、部分没有。我们把它列为后续工作，而不是这篇的确定收益。
 
 ### 怎么看这些结果
 
-第一，**类型感知列编码在 LZ4 的基础上还能继续显著降低 wire bytes**：
+第一，**列编码的类型覆盖从整数扩展到字符串后，wire bytes 继续明显下降**：
 
-- `exchange_int`：228.9 MB → 116.5 MB，再降约 49%；
-- `q09`：1401.3 MB → 871.0 MB，再降约 38%；
-- `q18`：650.3 MB → 420.0 MB，再降约 35%；
-- 相比完全不压缩的 raw，整体 wire bytes 降低到原来的 0.18–0.30，约 3.3×–5.5×。
+- `exchange_int`：228.9 MB → 116.9 MB，再降约 49%；
+- `q09`：1401.4 MB → 819.0 MB，再降约 42%；
+- `q18`：651.0 MB → 422.3 MB，再降约 35%；
+- 相比完全不压缩的 raw，整体 wire bytes 降到 0.18–0.28×，约 3.5×–5.5×。
 
-第二，**50 Gb/s 链路上的 wall time 收益有限，符合上一篇的模型**。这条跨机链路带宽很高，查询的主要时间花在 rustfs 读取、扫描、join/聚合等 CPU/IO 工作上，网络并非瓶颈。因此 wire bytes 降了几倍，wall time 只改善约 5%–15%，部分差异也落在测量噪声里。如果把链路换成受限跨 AZ 或慢速网络，字节节省更可能转化为真实的 wall-clock 收益。
+第二，**列覆盖后跳过整 chunk LZ4 的收益在 CPU 上比在 wire bytes 上更明显**。`exchange_int`/`q18` 这类主要已被整数 codec 覆盖的 chunk，继续整块 LZ4 只能再省零点几个百分点甚至几乎不省，却要付出可观的压缩 CPU；跳过之后 chunk compress CPU 降到毫秒级。`q09` 则是字符串 LZ4 先覆盖掉原来留给整块 LZ4 的残差，既把 bytes 从约 880 MB 压到 819 MB，又把 chunk compress CPU 从 1.66 s 降到 0.12 s；代价是列编解码 CPU 有所上升，总体 CPU 大致持平到略降。`int_only` 的对照说明：如果字符串没有列级编码，整块 LZ4 fallback 仍然必要。
 
-第三，**`auto` 的 CPU 成本是一个明确的优化点**。自动选择需要采样多个候选编码，虽然能避免选到不合适的编码，但在 SF100 这种批量大、列数多的场景下，候选评估本身会消耗可观的 CPU。后续可以考虑降低候选评估成本、缩小采样范围，或者进一步利用列级统计信息直接剪枝候选。
+第三，**50 Gb/s 链路上的 wall time 收益仍有限，符合上一篇的模型**。这条跨机链路带宽很高，查询的主要时间花在 rustfs 读取、扫描、join/聚合等 CPU/IO 工作上，网络并非瓶颈。wire bytes 降了几倍，wall time 差异大多落在测量噪声里；如果把链路换成受限跨 AZ 或慢速网络，字节节省更可能转化为真实 wall-clock 收益。
+
+第四，**`auto` 的 CPU 成本仍是明确的优化点**。自动选择需要采样多个候选编码；字符串 LZ4 让选中的编码收益更高，但候选评估本身仍消耗可观 CPU。后续可以考虑降低候选评估成本、缩小采样范围，或者利用列级统计信息直接剪枝候选。自适应 per-peer gate 在 50 Gb/s 链路 + rustfs 扫描压力下的波动也仍需排查。
 
 ## 还没做完的事
 
@@ -208,11 +230,11 @@ FROM (
 
 1. **只测了 3 条 query**。目前只覆盖 `exchange_int`、`q09`、`q18`，还没有跑 TPC-H SF100 的其他 query，也没有跑 TPC-DS SF100。全量 121 条 query 的收益分布、计划差异和压缩率变化需要用同一套方法补齐。
 2. **还没有 AWS S3 + 跨 AZ / 限速链路的真实数据**。本次是两台本机所在网络的机器 + rustfs，链路 50 Gb/s、RTT 0.08 ms；还需要在真实 AWS S3、跨 AZ、带宽受限或 object-store shuffle 场景下验证。尤其是 object-store shuffle 模式下，请求延迟和范围读取的行为与 direct-TCP 完全不同。
-3. **Float/Double 仍未验证，字符串还需要继续优化和扩展**。字符串列已经接入列级 LZ4，并在全列覆盖时跳过整 chunk LZ4；但 `DictBitPack`/FSST 的等效吞吐目前仍低于 LZ4，需要先优化再判断是否值得加入列编码候选。浮点列方面，存储里已有 ALP/ALPFloat，但仍需补 microbenchmark 和 exchange 接入验证。整数列的结论不能直接推广到浮点和字符串。
-4. **优化 Auto 选择和自适应 gate**。包括降低候选评估 CPU、评估在已经完全列编码的 chunk 上跳过 LZ4 的收益，以及排查本次自适应模式在高速链路 + rustfs 扫描压力下判定波动的原因。其中一个值得探索的方向是：能否让 `GooseFrame` 格式或上游内存数据结构提前携带（或复用已有的计算）列级统计信息，比如值域 `min/max`、相邻差值范围、离群值比例、长游程等。拿到这些信息后，`auto` 可以跳过明显不合适的候选——例如值域位宽已经接近打满 64 bit 时直接跳过 FOR/PFOR——或对近似单调、差分范围很小的列优先尝试 DeltaBitPack，只在必要时再做局部采样验证；同样，per-peer 自适应 gate 也可以利用列级统计更早地估计编码收益，而不必等到实际编码后才看到结果。
+3. **Float/Double 仍未验证，字符串还需要继续优化和扩展**。字符串列已经接入列级 LZ4（Flat + Dictionary），并在全列覆盖时跳过整 chunk LZ4；但 `DictBitPack`/FSST 的等效吞吐目前仍低于 LZ4，需要先优化再判断是否值得加入列编码候选。浮点列方面，存储里已有 ALP/ALPFloat，但仍需补 microbenchmark 和 exchange 接入验证。整数列的结论不能直接推广到浮点和字符串。
+4. **继续优化 Auto 选择和自适应 gate**。覆盖式跳过整 chunk LZ4 已经落地并在实验中验证，但 Auto 仍需评估多个列编码候选；后续包括降低候选评估 CPU、排查自适应模式在高速链路 + rustfs 扫描压力下判定波动的原因。其中一个值得探索的方向是：能否让 `GooseFrame` 格式或上游内存数据结构提前携带（或复用已有的计算）列级统计信息，比如值域 `min/max`、相邻差值范围、离群值比例、长游程等。拿到这些信息后，`auto` 可以跳过明显不合适的候选——例如值域位宽已经接近打满 64 bit 时直接跳过 FOR/PFOR——或对近似单调、差分范围很小的列优先尝试 DeltaBitPack，只在必要时再做局部采样验证；同样，per-peer 自适应 gate 也可以利用列级统计更早地估计编码收益，而不必等到实际编码后才看到结果。
 
 ## 结语
 
-上一篇博客的核心结论是：**压缩是否划算，取决于每条链路的每核带宽和编解码吞吐之间的竞争**。这篇的结果补充了另一半：当 shuffle 数据是列式格式时，通用 LZ4 并不是唯一的压缩手段；利用整数列的值域和相邻差值结构，FOR/Delta/PFOR 可以在保持高吞吐的同时把 wire bytes 再压低一个量级，从而扩大压缩收益区间。
+上一篇博客的核心结论是：**压缩是否划算，取决于每条链路的每核带宽和编解码吞吐之间的竞争**。这篇的结果补充了另一半：当 shuffle 数据是列式格式时，通用 LZ4 并不是唯一的压缩手段。整数列利用值域和相邻差值结构走 FOR/Delta/PFOR，字符串列使用列级 LZ4；当一列已经被列编码覆盖，就不再为整 chunk 重复支付通用 LZ4 的 CPU。两者合起来既把 wire bytes 再压低一个量级，也把压缩工作放到了真正需要它的列上。
 
-但类型感知编码同样不是“无脑开就赢”：它需要按数据采样选择、在收益不足时回退、控制 Auto 的评估成本，并且最终是否转化为 wall time 收益，仍然取决于链路带宽、CPU 预算和查询计划。下一步我们会把完整 TPC-H/TPC-DS、AWS S3 跨 AZ 场景以及浮点类型、字符串的字典/FSST 编码补齐，再看它在生产链路中的真实边界。
+但类型感知编码同样不是“无脑开就赢”：它需要按数据形态选择、在收益不足时回退、控制 Auto 的评估成本，并且最终是否转化为 wall time 收益，仍然取决于链路带宽、CPU 预算和查询计划。下一步我们会把完整 TPC-H/TPC-DS、AWS S3 跨 AZ 场景以及浮点类型、字符串的字典/FSST 编码补齐，再看它在生产链路中的真实边界。
